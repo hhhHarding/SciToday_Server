@@ -30,6 +30,8 @@ export interface DigestContent {
   source: string;
   created_at: string;
   content: string;
+  ai_filter_status: "scored" | "unfiltered";
+  ai_filter_warning: string;
   original_url: string;
   pdf_available: boolean;
 }

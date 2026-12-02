@@ -77,6 +77,45 @@ class ArticleAbstractParserTests(unittest.TestCase):
         self.assertEqual(text, ABSTRACT)
         self.assertEqual(source, "element:abstract-container")
 
+    def test_rss_metadata_only_description_is_not_an_abstract(self):
+        ogr_description = """
+            <p>Publication date: Available online 14 July 2026</p>
+            <p><b>Source:</b> Ore Geology Reviews</p>
+            <p>Author(s): Zheng Liu, Lin Sun, Wei Zhang, Qing-He Yan</p>
+        """
+        self.assertEqual(
+            tasks._extract_rss_abstract(ogr_description, "Controls on REE enrichment"),
+            "",
+        )
+
+    def test_rss_abstract_is_separated_from_metadata(self):
+        rss_description = f"""
+            <p>Publication date: 15 July 2026</p>
+            <p><b>Source:</b> Example Journal</p>
+            <p>Author(s): A. Author, B. Author</p>
+            <p><b>Abstract:</b> {ABSTRACT}</p>
+        """
+        self.assertEqual(
+            tasks._extract_rss_abstract(rss_description, "Paper"),
+            ABSTRACT,
+        )
+        flattened = (
+            "Publication date: 15 July 2026 Source: Example Journal "
+            f"Author(s): A. Author, B. Author Abstract: {ABSTRACT}"
+        )
+        self.assertEqual(tasks._extract_rss_abstract(flattened, "Paper"), ABSTRACT)
+
+    def test_reader_markdown_requires_explicit_abstract_and_stops_at_next_section(self):
+        content = f"# Paper\n## Abstract\n{ABSTRACT}\n## Introduction\nNot part of abstract."
+        text, source = tasks._extract_abstract_from_glm_reader_content(content)
+        self.assertEqual(text, ABSTRACT)
+        self.assertEqual(source, "markdown:abstract")
+
+        text, source = tasks._extract_abstract_from_glm_reader_content(
+            "# Paper\nPublisher page prose that is deliberately long enough but has no abstract heading."
+        )
+        self.assertEqual((text, source), ("", ""))
+
 
 class ArticleAbstractFetchTests(unittest.TestCase):
     def test_fetch_is_streamed_bounded_and_closes_response(self):
@@ -108,25 +147,37 @@ class ArticleAbstractFetchTests(unittest.TestCase):
         self.assertEqual(result["status"], "http_403")
         self.assertTrue(response.closed)
 
-    def test_enrichment_failure_keeps_rss_item_usable(self):
-        item = {"title": "Paper", "link": "https://publisher.example/article", "summary": "RSS summary"}
+    def test_reader_enrichment_failure_keeps_clean_rss_abstract(self):
+        rss_abstract = (
+            "This RSS abstract contains enough scientific prose to remain useful when "
+            "the Reader cannot retrieve an explicit abstract section."
+        )
+        item = {
+            "title": "Paper",
+            "link": "https://publisher.example/article",
+            "summary": rss_abstract,
+        }
         with patch.object(
             tasks,
-            "fetch_original_abstract",
-            return_value={
-                "text": "",
-                "source": "",
-                "status": "timeout",
-                "final_url": "",
-                "truncated": False,
-            },
+            "_ai_config",
+            return_value=("key", "https://open.bigmodel.cn/api/paas/v4", "glm-5.1"),
+        ), patch.object(
+            tasks,
+            "fetch_with_glm_reader",
+            return_value={"status": "no_abstract", "abstract": ""},
         ):
             enriched = tasks.enrich_rss_item_with_original_abstract(
                 item,
-                config={"rss": {"fetch_original_abstract": True}},
+                config={
+                    "rss": {
+                        "fetch_original_abstract": True,
+                        "glm_reader_enabled": True,
+                    }
+                },
             )
-        self.assertEqual(enriched["summary"], "RSS summary")
-        self.assertEqual(enriched["original_abstract_status"], "timeout")
+        self.assertEqual(enriched["rss_abstract"], rss_abstract)
+        self.assertEqual(enriched["original_abstract_status"], "reader_no_abstract")
+        self.assertEqual(enriched["glm_reader_status"], "page_error:no_abstract")
 
     def test_ai_prompt_and_notification_include_original_abstract(self):
         item = {
@@ -137,16 +188,13 @@ class ArticleAbstractFetchTests(unittest.TestCase):
         }
         with patch.object(tasks, "_env_or_cfg", return_value="key"), patch.object(
             tasks, "_cfg", return_value="prompt"
-        ), patch.object(tasks, "_ai_call", return_value="digest") as ai, patch.object(
-            tasks, "_ai_digest_with_glm_reader"
-        ) as glm_reader:
+        ), patch.object(tasks, "_ai_call", return_value="digest") as ai:
             digest = tasks.ai_digest_one(item)
         self.assertTrue(digest.startswith("digest"))
         self.assertIn("【原文摘要】", digest)
         self.assertIn(ABSTRACT, digest)
         self.assertIn("【原文页面提取摘要】", ai.call_args.args[0])
         self.assertIn(ABSTRACT, ai.call_args.args[0])
-        glm_reader.assert_not_called()
 
         with patch.object(push, "send_notification", return_value=True) as send:
             self.assertTrue(
@@ -162,51 +210,60 @@ class ArticleAbstractFetchTests(unittest.TestCase):
         self.assertIn("…", send.call_args.args[1])
         self.assertLess(message.index("摘要:"), message.index("关键词:"))
 
+        with patch.object(push, "send_notification", return_value=True) as send:
+            push.send_digest_notification(
+                "中文标题",
+                "关键词",
+                "digest.html",
+                summary="摘要",
+                warning=tasks.AI_FILTER_WARNING,
+            )
+        self.assertTrue(send.call_args.args[1].startswith(tasks.AI_FILTER_WARNING + "\n"))
+
     def test_notification_summary_fallback_priority(self):
-        digest = "中文题目：测试\n中文关键词：甲、乙\n这是 digest 正文预览。"
+        rss_abstract = (
+            "This RSS abstract contains enough prose to be accepted as a real partial "
+            "abstract for notification fallback testing."
+        )
+        translated = "这是一段经过忠实翻译的 RSS 摘要。"
+        digest = f"【RSS 摘要翻译】\n{translated}\n\n【RSS 原始摘要】\n{rss_abstract}"
         item = {
             "original_abstract": "Python abstract",
-            "summary": "RSS summary",
+            "rss_abstract": rss_abstract,
         }
-        self.assertEqual(tasks.notification_summary_for_item(item, digest), "Python abstract")
+        self.assertEqual(tasks.notification_summary_for_item(item, digest), translated)
 
+        digest = ""
         item["original_abstract"] = ""
         self.assertEqual(
             tasks.notification_summary_for_item(item, digest),
-            "RSS summary",
+            rss_abstract,
         )
 
-        item["glm_reader_status"] = "success"
+        item["rss_abstract"] = ""
         self.assertEqual(
             tasks.notification_summary_for_item(item, digest),
-            "这是 digest 正文预览。",
-        )
-
-        item["glm_reader_status"] = "page_error:empty_content"
-        self.assertEqual(tasks.notification_summary_for_item(item, digest), "RSS summary")
-
-        item["summary"] = ""
-        self.assertEqual(
-            tasks.notification_summary_for_item(item, digest),
-            "这是 digest 正文预览。",
+            tasks.NO_ABSTRACT_MESSAGE,
         )
 
     def test_fetch_original_abstract_switch_disables_glm_reader(self):
         item = {
             "link": "https://publisher.example/paper",
-            "original_abstract_status": "timeout",
+            "summary": "",
         }
-        eligible, status = tasks._glm_reader_eligibility(
-            item,
-            config={
-                "rss": {
-                    "fetch_original_abstract": False,
-                    "glm_reader_enabled": True,
-                }
-            },
-        )
-        self.assertFalse(eligible)
-        self.assertEqual(status, "disabled")
+        with patch.object(tasks, "fetch_with_glm_reader") as reader:
+            tasks.enrich_rss_item_with_original_abstract(
+                item,
+                config={
+                    "rss": {
+                        "fetch_original_abstract": False,
+                        "glm_reader_enabled": True,
+                    }
+                },
+            )
+        reader.assert_not_called()
+        self.assertEqual(item["original_abstract_status"], "disabled")
+        self.assertEqual(item["glm_reader_status"], "disabled")
 
     def test_glm_reader_endpoint_only_accepts_official_general_api(self):
         self.assertEqual(
@@ -242,6 +299,8 @@ class ArticleAbstractFetchTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "success")
         self.assertIn(ABSTRACT, result["content"])
+        self.assertEqual(result["abstract"], ABSTRACT)
+        self.assertEqual(result["abstract_source"], "markdown:abstract")
         self.assertEqual(
             post.call_args.args[0],
             "https://open.bigmodel.cn/api/paas/v4/reader",
@@ -270,13 +329,47 @@ class ArticleAbstractFetchTests(unittest.TestCase):
         self.assertEqual(result["status"], "api_error:reader.blocked")
         self.assertEqual(result["content"], "")
 
-    def test_python_failure_routes_digest_through_glm_reader(self):
+    def test_glm_reader_rejects_challenge_and_unlabelled_page_content(self):
+        for payload, expected in (
+            ({
+                "reader_result": {
+                    "title": "Just a moment...",
+                    "description": "",
+                    "content": "Enable JavaScript and cookies to continue",
+                }
+            }, "challenge_page"),
+            ({
+                "reader_result": {
+                    "title": "Paper",
+                    "description": ABSTRACT,
+                    "content": "# Paper\n" + ABSTRACT,
+                }
+            }, "no_abstract"),
+            ({
+                "reader_result": {
+                    "title": "Access error",
+                    "description": "",
+                    "content": "https://www.sciencedirect.com/user/error/ATN-20",
+                }
+            }, "challenge_page"),
+        ):
+            response = _JsonResponse(payload)
+            with patch.object(tasks, "assert_safe_outbound_url"), patch.object(
+                tasks.AI_SESSION, "post", return_value=response
+            ):
+                result = tasks.fetch_with_glm_reader(
+                    "https://publisher.example/paper",
+                    "secret-key",
+                    "https://open.bigmodel.cn/api/paas/v4",
+                )
+            self.assertEqual(result["status"], expected)
+            self.assertEqual(result["abstract"], "")
+
+    def test_reader_abstract_is_the_only_reader_text_sent_to_digest_ai(self):
         item = {
             "title": "Paper",
-            "summary": "RSS summary",
+            "summary": "Publication date: 15 July 2026 Source: Journal Author(s): A. Author",
             "link": "https://publisher.example/paper",
-            "original_abstract": "",
-            "original_abstract_status": "http_403",
         }
         cfg = {
             "rss": {
@@ -299,50 +392,93 @@ class ArticleAbstractFetchTests(unittest.TestCase):
             ),
             patch.object(
                 tasks,
-                "_ai_digest_with_glm_reader",
-                return_value=("reader digest", "success"),
+                "fetch_with_glm_reader",
+                return_value={
+                    "status": "success",
+                    "abstract": ABSTRACT,
+                    "abstract_source": "markdown:abstract",
+                    "content": "FULL READER PAGE MUST NOT ENTER THE AI PROMPT",
+                },
             ) as reader,
-            patch.object(tasks, "_ai_call") as plain_ai,
+            patch.object(tasks, "_ai_call", return_value="reader digest") as ai,
         ):
+            tasks.enrich_rss_item_with_original_abstract(item, config=cfg)
             digest = tasks.ai_digest_one(item)
 
-        self.assertEqual(digest, "reader digest")
+        self.assertTrue(digest.startswith("reader digest"))
         self.assertEqual(item["glm_reader_status"], "success")
         reader.assert_called_once()
-        plain_ai.assert_not_called()
+        self.assertIn(ABSTRACT, ai.call_args.args[0])
+        self.assertNotIn("FULL READER PAGE", ai.call_args.args[0])
 
-    def test_glm_reader_page_failure_uses_rss_digest(self):
+    def test_reader_failure_translates_and_preserves_clean_rss_abstract(self):
+        rss_abstract = (
+            "This RSS abstract reports geological observations from several field sites "
+            "and preserves the limited evidence supplied by the publisher feed."
+        )
         item = {
-            "summary": "RSS summary",
+            "title": "Paper",
+            "summary": rss_abstract,
             "link": "https://publisher.example/paper",
         }
-        with patch.object(
-            tasks,
-            "_ai_config",
-            return_value=(
-                "key",
-                "https://open.bigmodel.cn/api/paas/v4",
-                "glm-5.1",
+        cfg = {"rss": {"fetch_original_abstract": True, "glm_reader_enabled": True}}
+        with (
+            patch.object(
+                tasks,
+                "_ai_config",
+                return_value=("key", "https://open.bigmodel.cn/api/paas/v4", "glm-5.1"),
             ),
-        ), patch.object(
-            tasks,
-            "fetch_with_glm_reader",
-            return_value={"status": "empty_content", "content": ""},
-        ), patch.object(
-            tasks,
-            "_ai_call",
-            return_value="RSS digest",
-        ) as ai:
-            digest, status = tasks._ai_digest_with_glm_reader(
-                "RSS prompt with RSS summary",
-                "system",
-                item,
-            )
+            patch.object(
+                tasks,
+                "fetch_with_glm_reader",
+                return_value={"status": "no_abstract", "abstract": ""},
+            ),
+            patch.object(tasks, "_env_or_cfg", return_value="key"),
+            patch.object(tasks, "_ai_call", return_value="忠实翻译的 RSS 摘要。") as ai,
+        ):
+            tasks.enrich_rss_item_with_original_abstract(item, config=cfg)
+            digest = tasks.ai_digest_one(item)
 
-        self.assertEqual(digest, "RSS digest")
-        self.assertEqual(status, "page_error:empty_content")
+        self.assertEqual(item["glm_reader_status"], "page_error:no_abstract")
         self.assertTrue(item["glm_reader_attempted"])
-        self.assertIn("仅依据上面的 RSS 信息", ai.call_args.args[0])
+        self.assertEqual(item["abstract_fallback_status"], "rss_translated")
+        self.assertIn("【RSS 摘要翻译】\n忠实翻译的 RSS 摘要。", digest)
+        self.assertIn(f"【RSS 原始摘要】\n{rss_abstract}", digest)
+        self.assertIn("只翻译，不总结、不扩写", ai.call_args.args[0])
+
+    def test_translation_failure_keeps_rss_original(self):
+        rss_abstract = (
+            "This partial RSS abstract contains enough prose to remain useful even when "
+            "the configured translation API is unavailable."
+        )
+        item = {
+            "title": "Paper",
+            "rss_abstract": rss_abstract,
+            "original_abstract_attempted": True,
+        }
+        with patch.object(tasks, "_env_or_cfg", return_value="key"), patch.object(
+            tasks, "_ai_call", side_effect=RuntimeError("401 expired")
+        ):
+            digest = tasks.ai_digest_one(item)
+        self.assertEqual(item["abstract_fallback_status"], "rss_original")
+        self.assertIn(f"【RSS 原始摘要】\n{rss_abstract}", digest)
+        self.assertNotIn("【RSS 摘要翻译】", digest)
+
+    def test_no_reader_or_rss_abstract_uses_fixed_message_without_body_ai(self):
+        item = {
+            "title": "Paper",
+            "summary": "Publication date: 15 July 2026 Source: Journal Author(s): A. Author",
+            "original_abstract_attempted": True,
+        }
+        with patch.object(tasks, "_ai_call") as ai:
+            digest = tasks.ai_digest_one(item)
+        ai.assert_not_called()
+        self.assertEqual(item["abstract_fallback_status"], "no_abstract")
+        self.assertIn(f"【摘要】\n{tasks.NO_ABSTRACT_MESSAGE}", digest)
+        self.assertEqual(
+            tasks.notification_summary_for_item(item, digest),
+            tasks.NO_ABSTRACT_MESSAGE,
+        )
 
 
 if __name__ == "__main__":

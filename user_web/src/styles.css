@@ -121,6 +121,13 @@ a { color: var(--primary); }
 }
 .error-banner { color: var(--error); background: var(--error-container); }
 .notice-banner { color: var(--on-primary-container); background: var(--primary-container); }
+.ai-filter-warning-banner {
+  margin-bottom: 16px;
+  border: 2px solid #f59e0b;
+  color: #92400e;
+  background: #fef3c7;
+  font-weight: 750;
+}
 .progress-card {
   margin: 8px 0 12px; padding: 14px; border: 1px solid var(--outline); border-radius: 14px; background: var(--surface);
 }

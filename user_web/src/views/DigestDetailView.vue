@@ -144,6 +144,9 @@ onMounted(load);
     <div v-if="error" class="banner error-banner">{{ error }}</div>
     <div v-if="loading" class="detail-loading"><div class="spinner"></div></div>
     <article v-else-if="tab === 'content' && content" class="article-content">
+      <div v-if="content.ai_filter_warning" class="banner ai-filter-warning-banner">
+        {{ content.ai_filter_warning }}
+      </div>
       <div class="article-meta">
         <span>{{ content.source === "pdf" ? "PDF 总结" : "RSS 总结" }}</span>
         <a v-if="content.original_url" :href="content.original_url" target="_blank" rel="noopener noreferrer">打开原文 ↗</a>
