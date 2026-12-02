@@ -61,10 +61,13 @@ def send_digest_notification(
     config=None,
     original_abstract="",
     summary="",
+    warning="",
 ):
     # original_abstract is retained for callers from older server versions.
     summary_text = " ".join(str(summary or original_abstract or "").split())
-    msg = f"中文题目: {cn_title}"
+    warning_text = " ".join(str(warning or "").split())
+    msg = f"{warning_text}\n" if warning_text else ""
+    msg += f"中文题目: {cn_title}"
     if summary_text:
         excerpt = summary_text[:180].rstrip()
         if len(summary_text) > 180:

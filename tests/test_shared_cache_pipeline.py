@@ -20,7 +20,10 @@ class _FakeEntry:
     def __init__(self, title, link):
         self.title = title
         self.link = link
-        self.summary = f"summary of {title}"
+        self.summary = (
+            f"This RSS abstract for {title} contains enough scientific prose to pass "
+            "the strict RSS abstract validator used by the shared cache pipeline."
+        )
         self.id = link
         self.published_parsed = None
 
@@ -73,8 +76,8 @@ class SharedCachePipelineTests(unittest.TestCase):
         return {
             "ai": {
                 "api_key": api_key,
-                "base_url": "https://example.invalid",
-                "model": "m",
+                "base_url": "https://open.bigmodel.cn/api/paas/v4",
+                "model": "glm-5.1",
             },
             "rss": {"lookback_days": 7, "max_push_items": 20},
         }
@@ -110,12 +113,10 @@ class SharedCachePipelineTests(unittest.TestCase):
 
         with patch.object(tasks, "_fetch_single_feed", side_effect=_feed_entries), \
                 patch.object(tasks, "_ai_call", side_effect=fake_ai_call), \
-                patch.object(tasks, "fetch_original_abstract", return_value={
-                    "text": original_abstract,
-                    "source": "meta:citation_abstract",
-                    "status": "ok",
-                    "final_url": "https://publisher.example/article",
-                    "truncated": False,
+                patch.object(tasks, "fetch_with_glm_reader", return_value={
+                    "abstract": original_abstract,
+                    "abstract_source": "markdown:abstract",
+                    "status": "success",
                 }):
             with tenant_context("owner"):
                 result = tasks.run_shared_rss_ingest()
@@ -138,7 +139,7 @@ class SharedCachePipelineTests(unittest.TestCase):
         self.assertEqual(feeds, {FEED_A, FEED_B})
         self.assertEqual(len(abstracts), 1)
         self.assertTrue(next(iter(abstracts)).startswith("Original publisher abstract"))
-        self.assertTrue(all(summary.startswith("summary of ") for summary in rss_summaries))
+        self.assertTrue(all(summary.startswith("This RSS abstract for ") for summary in rss_summaries))
 
         # 再跑一次不应重复消化（shared_seen 去重）。
         result2, _ = self._run_ingest_with_fake_ai()
@@ -171,6 +172,80 @@ class SharedCachePipelineTests(unittest.TestCase):
             }
             con.close()
         self.assertEqual(pending_titles, titles_a)
+
+    def test_shared_delivery_scores_with_original_abstract(self):
+        self._run_ingest_with_fake_ai()
+        captured = []
+        state = {
+            "version": 0,
+            "new_count": 0,
+            "processed_new_count": 0,
+            "feedback_revision": 0,
+            "processed_feedback_revision": 0,
+        }
+        profile = {
+            "profile": dict(tasks.DEFAULT_INTEREST_PROFILE),
+            "version": 0,
+        }
+
+        def fake_scores(candidates, _profile):
+            captured.extend(candidates)
+            return {
+                candidate["candidate_id"]: {
+                    "relevance_score": 80,
+                    "novelty_score": 20,
+                }
+                for candidate in candidates
+            }
+
+        with (
+            patch.object(tasks, "_interest_profile_state", return_value=state),
+            patch.object(tasks, "get_interest_profile", return_value=profile),
+            patch.object(tasks, "_score_candidate_chunk", side_effect=fake_scores),
+            patch.object(tasks.push, "send_digest_notification"),
+        ):
+            with tenant_context("t_alpha"):
+                delivered = tasks.deliver_shared_to_tenant()
+
+        self.assertEqual(delivered, 2)
+        self.assertEqual(len(captured), 2)
+        self.assertTrue(all(
+            candidate["summary"].startswith("Original publisher abstract")
+            for candidate in captured
+        ))
+
+    def test_shared_delivery_marks_scoring_failure_in_html_api_and_notification(self):
+        self._run_ingest_with_fake_ai()
+        state = {
+            "version": 2,
+            "new_count": 0,
+            "processed_new_count": 0,
+            "feedback_revision": 0,
+            "processed_feedback_revision": 0,
+        }
+        profile = {"profile": {"summary": "custom"}, "version": 2}
+        with (
+            patch.object(tasks, "_interest_profile_state", return_value=state),
+            patch.object(tasks, "get_interest_profile", return_value=profile),
+            patch.object(tasks, "_score_candidate_chunk", side_effect=RuntimeError("401 expired")),
+            patch.object(tasks.push, "send_digest_notification") as send,
+        ):
+            with tenant_context("t_alpha"):
+                delivered = tasks.deliver_shared_to_tenant()
+                digests = tasks.get_recent_digests(source="rss")
+                detail = tasks.get_digest_content(digests[0]["filename"])
+                raw = (tasks.INBOX_DIR / digests[0]["filename"]).read_text(encoding="utf-8")
+
+        self.assertEqual(delivered, 2)
+        self.assertEqual(detail["ai_filter_status"], tasks.AI_FILTER_STATUS_UNFILTERED)
+        self.assertEqual(detail["ai_filter_warning"], tasks.AI_FILTER_WARNING)
+        self.assertIn('<meta name="ai-filter-status" content="unfiltered">', raw)
+        self.assertIn(f'<div class="ai-filter-warning">{tasks.AI_FILTER_WARNING}</div>', raw)
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(
+            call.kwargs["warning"] == tasks.AI_FILTER_WARNING
+            for call in send.call_args_list
+        ))
 
     def test_pdf_candidate_sync_repairs_existing_shared_deliveries(self):
         self._run_ingest_with_fake_ai()

@@ -73,14 +73,11 @@ SciToday 是一个文献 RSS 抓取、AI 处理和推送的工具。本仓库是
 - README.md 中提到的 `installer/`、`start_server_pc.ps1` 不在本仓库里（在 release_stage 的旧版本中），README 有些过时。
 
 ## 状态（2026-12-02）
-- 最近一次提交是 2026-07-14 的"优化URL抓取能力"。主检出目录（非 worktree）里有未提交改动：
-  `tasks.py` 摘要抓取、相关测试，以及前端 3 个文件（`types.ts`、`styles.css`、`DigestDetailView.vue`，
-  新增 `ai_filter_status` / `ai_filter_warning` 提示横幅）；另有未跟踪的 `diagnose_abstract_fetch.py`。
-  前端分支基于已提交的 HEAD，不包含这些改动；合并前需要先和用户确认这些改动的去向。
-- 用户端改进分批在 worktree 里进行、尚未提交：第一批（导航文案、toast/撤销、筛选、批量并发）在
-  `distracted-shirley-082885`，第二批（收藏、搜索、分页与准确计数、增量更新、兴趣画像、RSS 源编辑、返回列表保留滚动位置）
-  在 `quizzical-zhukovsky-955d0f`，叠加在第一批之上；合并顺序为先第一批再第二批。第二批的后端改动：
-  `/api/digests` 支持 `offset`，条目带 `journal_group_key`，stats 带 `cursor`，journal-stats 带 `latest_ts`
-  并按最新时间排序（测试 `tests/test_digest_list_paging.py`）。
-- 后端全量测试在 HEAD 上就有 4 个失败（test_linux_deploy 反代、test_multi_token_auth 3 处），与前端改动无关。
+- `main` 已包含：9ec70b1（摘要抓取优化、详情页 `ai_filter_status` / `ai_filter_warning` 提示横幅、
+  `diagnose_abstract_fetch.py`），以及用户端第一、二批体验优化（导航文案、toast/撤销、筛选、收藏、搜索、
+  分页与准确计数、增量更新、兴趣画像、RSS 源编辑、返回列表保留滚动位置）。
+  第二批的后端改动：`/api/digests` 支持 `offset`，条目带 `journal_group_key`，stats 带 `cursor`，
+  journal-stats 带 `latest_ts` 并按最新时间排序（测试 `tests/test_digest_list_paging.py`）。
+  新前端依赖这些后端改动，部署时前后端必须一起更新。
+- 后端全量测试在 `main` 上有 4 个既有失败（test_linux_deploy 反代、test_multi_token_auth 3 处），与前端改动无关。
 - 已知的长期优化方向：`tasks.py` 过大，可考虑拆分；管理台（原生 JS）和用户端（Vue）技术栈不一致，可考虑统一。

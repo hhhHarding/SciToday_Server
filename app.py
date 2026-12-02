@@ -1808,7 +1808,7 @@ def api_chat():
 
 @app.route("/api/interest-profile", methods=["GET"])
 def api_get_interest_profile():
-    # 只读返回当前租户的兴趣画像；无画像时返回空对象（前端据此显示“暂无画像”）。
+    # 只读返回当前租户的兴趣画像；版本 0 返回默认地质学画像。
     return jsonify(tasks.get_interest_profile() or {})
 
 

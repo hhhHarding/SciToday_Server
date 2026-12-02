@@ -22,14 +22,16 @@ RSS discovery 默认按 60 分钟回退间隔运行，实际下次抓取会结�
 Wiley 任一 RSS 出现 403 时启用出版社级熔断，所有 Wiley RSS 至少暂停 24 小时，
 随后指数退避，最长 7 天。
 
-RSS 新条目在共享消化阶段会默认访问一次公网原文链接，依次从论文元数据、
-JSON-LD 和页面 abstract 区块提取原文摘要。请求沿用 RSS 的 SSRF/DNS 固定与逐跳
-重定向校验，正文最多读取 2 MiB，连接/读取超时为 5/10 秒；任何抓取或解析失败
-时，如果 AI 使用官方智谱通用 API（`https://open.bigmodel.cn/api/paas/v4`）和 GLM
-模型，且 `rss.glm_reader_enabled=true`，后端会调用一次智谱 Reader，最多将 48,000
-字符的页面内容在内存中交给当前 GLM 生成 digest，不保存完整网页。Reader 失败后
-回退到 RSS 摘要，再回退到 digest 预览，不阻断消化和租户投递。关闭
-`rss.fetch_original_abstract` 会同时关闭 Python 和智谱 Reader 原文增强。
+RSS 新条目会先从 description/summary 中剥离发布日期、来源、作者、DOI 和卷期等
+书目信息，只把剩余论文正文作为 `rss_abstract`。如果 AI 使用官方智谱通用 API
+（`https://open.bigmodel.cn/api/paas/v4`）和 GLM 模型，且
+`rss.fetch_original_abstract=true`、`rss.glm_reader_enabled=true`，共享消化阶段会对 RSS
+原文链接调用一次智谱 Reader。Reader 结果只有在排除 Cloudflare/ATN-20 等挑战页，
+并从明确的 Abstract、Summary 或“摘要”区块提取到 40–6000 字符正文后才算成功；
+完整网页不会发送给摘要 AI。Reader 未取得摘要时，后端只忠实翻译清理后的 RSS
+摘要并同时保留原文；RSS 也没有摘要时确定性显示“未获取到摘要内容”。翻译 API
+失败则保留 RSS 原文，不进行自由总结。`fetch_original_abstract()` 仅保留给诊断工具，
+不再属于自动投递链路。
 
 部署前运行 `user_web\build.ps1`，确保发布包包含
 `user_web\dist\index.html`；线上运行不需要 Node.js。
