@@ -1,6 +1,7 @@
 import { onBeforeUnmount, ref } from "vue";
 import { api, jsonBody } from "../api";
 import { exclusiveFlags, onDigestSync, pickFlags, publishDigestSync, saveFlags } from "../digestSync";
+import { t } from "../i18n";
 import type { Digest, DigestFlags, SearchResponse } from "../types";
 
 function reason(value: unknown, fallback: string): string {
@@ -49,7 +50,7 @@ export function useDigestSearch() {
       if (current !== seq) return;
       items.value = [];
       candidateCount.value = 0;
-      error.value = reason(failure, "搜索失败");
+      error.value = reason(failure, t("search.failed"));
     } finally {
       if (current === seq) loading.value = false;
     }
@@ -71,7 +72,7 @@ export function useDigestSearch() {
       items.value = result.items;
       aiRanked.value = true;
     } catch (failure) {
-      if (current === seq) error.value = reason(failure, "AI 精排失败");
+      if (current === seq) error.value = reason(failure, t("search.aiRankFailed"));
     } finally {
       if (current === seq) ranking.value = false;
     }
@@ -96,7 +97,7 @@ export function useDigestSearch() {
       Object.assign(digest, await saveFlags(digest.filename, next));
     } catch (failure) {
       Object.assign(digest, previous);
-      error.value = reason(failure, "状态更新失败");
+      error.value = reason(failure, t("common.updateFailed"));
     }
   }
 

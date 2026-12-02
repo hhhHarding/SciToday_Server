@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { FeedToast } from "../composables/useDigestFeed";
+import { t } from "../i18n";
 import type { TaskProgress } from "../types";
 
 defineProps<{
@@ -17,14 +18,14 @@ defineEmits<{ applyPending: [] }>();
   <div v-if="error" class="banner error-banner" role="alert">{{ error }}</div>
   <div v-if="progress" class="progress-card">
     <div>
-      <strong>{{ progressLabel || "任务处理中" }}</strong>
+      <strong>{{ progressLabel || t("state.taskRunning") }}</strong>
       <span>{{ progress.message }}</span>
     </div>
     <progress :max="Math.max(progress.total, 1)" :value="progress.current"></progress>
   </div>
   <!-- 吸顶提示：用户正在往下看时不直接插入新文章，避免内容跳动。 -->
   <button v-if="pendingCount" class="new-items-pill" type="button" @click="$emit('applyPending')">
-    ↑ {{ pendingCount }} 篇新文章
+    {{ t("state.newItems", { n: pendingCount }) }}
   </button>
   <!-- 固定在视口底部：列表滚到下方时也能看到提示和撤销按钮。 -->
   <div class="toast-region" aria-live="polite">
