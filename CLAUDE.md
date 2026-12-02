@@ -37,11 +37,25 @@ SciToday 是一个文献 RSS 抓取、AI 处理和推送的工具。本仓库是
   缓存的页面在 `onActivated` 恢复轮询、刷新计数并检查新文章，`onDeactivated` 暂停。
 - `src/views/`：`LoginView`、`MessagesView`（导航"订阅"：RSS，按期刊分组/按时间 + 全部/感兴趣/收藏/不喜欢筛选 + 搜索，
   搜索词在 URL `?q=`）、`RecommendationView`（AI推荐/探索 + 兴趣画像 + 相关度/新颖度）、`ReadingView`（导航"PDF"：上传与总结）、
-  `DigestDetailView`（正文 / PDF 原文 / AI 追问）、`SettingsView`（定时、推荐阈值、AI、提示词、RSS 源（可筛选、编辑）、数据）。
-- `src/components/`：`AppShell`（桌面侧栏 + 手机底栏，断点 760px，列表页 KeepAlive）、`DigestCard`（含收藏、可选评分徽标）、
+  `DigestDetailView`（正文 / PDF 原文 / AI 追问；`digestContent.ts` 把"中文题目：/DOI：/【原文链接】"等行提取成标题区和侧栏信息，
+  正文和 AI 回复用 `RichText` 渲染；`readingQueue.ts` 在 sessionStorage 记下打开时的列表顺序，提供上一篇/下一篇，
+  直接打开链接时返回按钮回到来源列表）、`SettingsView`（外观与语言、定时、推荐阈值、AI、提示词、RSS 源（可筛选、编辑）、数据）。
+- `src/components/`：`AppShell`（桌面侧栏 + 手机底栏，断点 760px，列表页 KeepAlive，未读数徽标，全局快捷键）、
+  `DigestCard`（双语标题、收藏、可选评分徽标；操作按钮带 `data-action`，快捷键靠它触发）、
+  `PreferenceToggles`（白天/夜晚/跟随系统 + 中文/English）、`ShortcutHelp`（`?` 打开）、`RichText`（安全的 Markdown 子集）、
   `PageState`（错误横幅、进度卡、底部 toast、"N 篇新文章"按钮）、`LoadMore`（滚动到底自动加载 + 按钮）、
   `InterestProfileCard`（`/api/interest-profile`，默认折叠）。
-- `src/styles.css`：全部样式，CSS 变量 + `prefers-color-scheme` 深色模式。
+- `src/i18n/`：界面中英文。`t(key, params)` 是响应式的，`zh.ts` 为基准，`en.ts` 类型上必须覆盖同样的键
+  （测试还会检查占位符一致）。只翻译界面；抓取和 AI 生成的内容不翻译，主标题随语言在 `cn_title`/`title` 间切换
+  （`utils.ts` 的 `displayTitle`/`secondaryTitle`）。语言存 `localStorage["scitoday:locale"]`，默认中文。
+- `src/theme.ts`：白天/夜晚/跟随系统，存 `localStorage["scitoday:theme"]`。手动选择时 `<html data-theme="light|dark">`，
+  跟随系统时不设属性，由 CSS 媒体查询决定（CSP 禁止内联脚本，这样首屏也不会闪）。
+- `src/styles.css`：全部样式，只用 CSS 变量。夜晚配色是中性灰（只有强调色为蓝），在 `:root[data-theme="dark"]` 和
+  `@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) }` 两处定义，改配色要两处同步。
+  详情页 ≥1120px 为"正文 + 280px 侧栏"两栏，以下变为单栏（操作在正文上方、文章信息在下方）。
+- `src/shortcuts.ts`：单键快捷键（输入框内、带 Ctrl/⌘/Alt 时不响应）；列表 j/k/o/i/f/d/m、`/` 搜索、1–4 切换页面；
+  详情页 j/k/←/→/o/Esc 在 `DigestDetailView` 里处理。`visibility.ts` 的 `visibleInterval()` 在标签页隐藏时暂停轮询，
+  所有定时请求（进度、状态、未读数 `composables/useUnreadCounts.ts`）都用它。
 - 聊天记录存 IndexedDB（`chatDb.ts`），界面偏好存 localStorage（键用 `preferenceKey(tenant, name)`）。
 
 ## 常用命令
@@ -59,7 +73,7 @@ SciToday 是一个文献 RSS 抓取、AI 处理和推送的工具。本仓库是
 - 前端生产环境和 `/api` 必须同源（HTTPS）。
 - 改动后端逻辑时同步补充或更新 `tests/`；改动前端后至少跑 typecheck 和 vitest，并按 skill 的清单在桌面/手机/深色模式下看一遍。
 - 前端新功能优先复用后端已有接口（skill 第 6 节列出了后端已有但前端未用的接口），确需新接口时同时改 `app.py`、`tasks.py` 和测试。
-- 界面文案用中文。
+- 界面文案一律走 `t()`，同时在 `i18n/zh.ts` 和 `i18n/en.ts` 加键；不要在模板里写死中文。
 
 ## 推荐使用的 skill
 - `user-web-dev`（项目内）：起环境、登录、验证清单、接口速查。`run` skill 会优先使用它。
@@ -80,4 +94,7 @@ SciToday 是一个文献 RSS 抓取、AI 处理和推送的工具。本仓库是
   journal-stats 带 `latest_ts` 并按最新时间排序（测试 `tests/test_digest_list_paging.py`）。
   新前端依赖这些后端改动，部署时前后端必须一起更新。
 - 后端全量测试在 `main` 上有 4 个既有失败（test_linux_deploy 反代、test_multi_token_auth 3 处），与前端改动无关。
+- 第三批（仅网页端，分支 `claude/jovial-bardeen-b56516`，未提交时以工作区为准）：结构化详情页 + 上一篇/下一篇、
+  快捷键与未读数、后台标签页暂停轮询、AI 追问 Markdown/Ctrl+Enter/复制、白天/夜晚模式、中英文界面。纯前端，不需要改后端。
+  原计划的手机卡片滑动操作（第 14 项）属于 APP 方向，暂不做。
 - 已知的长期优化方向：`tasks.py` 过大，可考虑拆分；管理台（原生 JS）和用户端（Vue）技术栈不一致，可考虑统一。

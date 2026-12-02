@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { t } from "../i18n";
 
 const props = defineProps<{
   loading: boolean;
@@ -41,10 +42,10 @@ onBeforeUnmount(() => observer?.disconnect());
 <template>
   <div ref="root" class="load-more">
     <button v-if="hasMore" type="button" :disabled="loading" @click="emit('more')">
-      {{ loading ? "加载中…" : "加载更多" }}
+      {{ loading ? t("more.loading") : t("more.button") }}
     </button>
     <!-- 短列表一眼就能看完，不需要"已全部加载"的提示。 -->
-    <span v-else-if="shown > 10">已全部加载</span>
-    <small v-if="total != null && hasMore">已显示 {{ shown }} / {{ total }} 篇</small>
+    <span v-else-if="shown > 10">{{ t("more.done") }}</span>
+    <small v-if="total != null && hasMore">{{ t("more.shown", { shown, total }) }}</small>
   </div>
 </template>

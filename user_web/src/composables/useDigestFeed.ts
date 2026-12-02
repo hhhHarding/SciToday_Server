@@ -18,7 +18,10 @@ import type {
   ProgressResponse,
   TaskProgress,
 } from "../types";
+import { t } from "../i18n";
+import { setReadingQueue } from "../readingQueue";
 import { runPool } from "../utils";
+import { visibleInterval } from "../visibility";
 
 /** 列表筛选：all 隐藏"不喜欢"；其余只看对应标记（收藏跨 RSS 与 PDF）。 */
 export type FeedFilter = "all" | "interested" | "disliked" | "favorite";
@@ -77,11 +80,11 @@ function reason(value: unknown, fallback: string): string {
 }
 
 function changedLabel(patch: FlagPatch): string {
-  if (patch.disliked === true) return "已标为不喜欢，不再显示";
-  if (patch.favorite === false) return "已取消收藏";
-  if (patch.interested === false) return "已取消感兴趣";
-  if (patch.disliked === false) return "已取消不喜欢";
-  return "已移出当前列表";
+  if (patch.disliked === true) return t("feed.dislikedHidden");
+  if (patch.favorite === false) return t("feed.unfavorited");
+  if (patch.interested === false) return t("feed.uninterested");
+  if (patch.disliked === false) return t("feed.undisliked");
+  return t("feed.movedOut");
 }
 
 export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) {
@@ -107,7 +110,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
   const error = ref("");
   const toast = ref<FeedToast | null>(null);
   const progress = ref<TaskProgress | null>(null);
-  let timer = 0;
+  let stopPolling: (() => void) | null = null;
   let toastTimer = 0;
   let countsTimer = 0;
   let loadSeq = 0;
@@ -224,7 +227,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       exhausted.value = items.length < PAGE_SIZE;
       error.value = "";
     } catch (failure) {
-      if (seq === loadSeq) error.value = reason(failure, "加载失败");
+      if (seq === loadSeq) error.value = reason(failure, t("common.loadFailed"));
     } finally {
       if (seq === loadSeq) {
         loading.value = false;
@@ -250,7 +253,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       merge(items);
       exhausted.value = items.length < PAGE_SIZE;
     } catch (failure) {
-      error.value = reason(failure, "加载失败");
+      error.value = reason(failure, t("common.loadFailed"));
     } finally {
       if (seq === loadSeq) loadingMore.value = false;
     }
@@ -272,7 +275,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       }
       merge(items);
     } catch (failure) {
-      error.value = reason(failure, "加载失败");
+      error.value = reason(failure, t("common.loadFailed"));
     } finally {
       groupLoading.value.delete(key);
     }
@@ -388,10 +391,10 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       await api(source === "rss" ? "/api/run/rss" : "/api/run/pdf", {
         method: "POST",
       });
-      flash(source === "rss" ? "已启动 RSS 获取" : "已启动 PDF 扫描");
+      flash(source === "rss" ? t("feed.rssStarted") : t("feed.pdfStarted"));
       await poll();
     } catch (failure) {
-      error.value = reason(failure, "任务启动失败");
+      error.value = reason(failure, t("feed.startFailed"));
     }
   }
 
@@ -423,7 +426,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
     } catch (failure) {
       Object.assign(digest, previous);
       if (removedAt >= 0) reinsert(digest, removedAt);
-      error.value = reason(failure, "状态更新失败");
+      error.value = reason(failure, t("common.updateFailed"));
       return;
     }
     scheduleCounts();
@@ -435,7 +438,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       }
       replaceToast({
         message: changedLabel(next),
-        actionLabel: "撤销",
+        actionLabel: t("common.undo"),
         action: () => void undoFlags(digest, removedAt, restore),
       });
     }
@@ -449,12 +452,18 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       Object.assign(digest, await saveFlags(digest.filename, restore));
       scheduleCounts();
     } catch (failure) {
-      error.value = reason(failure, "撤销失败");
+      error.value = reason(failure, t("common.undoFailed"));
       await load();
     }
   }
 
-  function open(digest: Digest) {
+  /**
+   * 打开文章。queue 是用户当时看到的列表（分组/筛选后的顺序），详情页据此提供上一篇/下一篇；
+   * 不传时用时间线。
+   */
+  function open(digest: Digest, queue?: readonly Digest[]) {
+    const origin = router.currentRoute?.value?.fullPath || "";
+    setReadingQueue(origin, queue ?? timeline.value);
     // 已读状态在后台更新，不阻塞跳转。
     if (!digest.is_read) void updateFlags(digest, { is_read: true });
     void router.push(`/digest/${encodeURIComponent(digest.filename)}`);
@@ -470,7 +479,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       });
     } catch (failure) {
       reinsert(digest, index);
-      error.value = reason(failure, "删除失败");
+      error.value = reason(failure, t("common.deleteFailed"));
       return;
     }
     publishDigestSync({ type: "removed", filename: digest.filename });
@@ -478,8 +487,8 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
     deletedBatch.push({ digest, index });
     const count = deletedBatch.length;
     showToast({
-      message: count > 1 ? `已删除 ${count} 篇` : "已删除",
-      actionLabel: "撤销",
+      message: count > 1 ? t("common.deletedMany", { n: count }) : t("common.deleted"),
+      actionLabel: t("common.undo"),
       action: () => void undoDelete(),
     });
   }
@@ -502,11 +511,11 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
     scheduleCounts();
     const failed = results.filter((result) => result.status === "rejected").length;
     if (failed) {
-      error.value = `${failed} 篇撤销失败，可在设置中“撤销全部删除”`;
+      error.value = t("feed.undoPartialFailed", { n: failed });
       await load();
       return;
     }
-    flash(batch.length > 1 ? `已恢复 ${batch.length} 篇` : "已撤销删除");
+    flash(batch.length > 1 ? t("common.restoredMany", { n: batch.length }) : t("common.undoneDelete"));
   }
 
   async function setRead(targets: Digest[], value: boolean): Promise<Digest[]> {
@@ -523,10 +532,10 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
       finished += 1;
       // 只覆盖进度提示，不顶掉期间出现的撤销提示（如删除）。
       if (targets.length > BULK_CONCURRENCY && !toast.value?.action) {
-        toast.value = { message: `正在更新 ${finished}/${targets.length}…` };
+        toast.value = { message: t("feed.updating", { done: finished, total: targets.length }) };
       }
     });
-    if (failed.size) error.value = `${failed.size} 篇未能更新，请稍后重试`;
+    if (failed.size) error.value = t("feed.updatePartialFailed", { n: failed.size });
     scheduleCounts();
     return targets.filter((digest) => !failed.has(digest));
   }
@@ -534,18 +543,18 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
   async function markAllRead() {
     const targets = digests.value.filter((digest) => !digest.is_read);
     if (!targets.length) {
-      flash("已加载的文章都已读");
+      flash(t("feed.allRead"));
       return;
     }
-    replaceToast({ message: `正在标记 ${targets.length} 篇为已读…` }, 0);
+    replaceToast({ message: t("feed.markingRead", { n: targets.length }) }, 0);
     const done = await setRead(targets, true);
     if (!done.length) {
       clearToast();
       return;
     }
     replaceToast({
-      message: `已将 ${done.length} 篇标为已读`,
-      actionLabel: "撤销",
+      message: t("feed.markedRead", { n: done.length }),
+      actionLabel: t("common.undo"),
       action: () => void undoMarkAllRead(done),
     });
   }
@@ -553,7 +562,7 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
   async function undoMarkAllRead(targets: Digest[]) {
     clearToast();
     const done = await setRead(targets, false);
-    if (done.length) flash(`已恢复 ${done.length} 篇为未读`);
+    if (done.length) flash(t("feed.restoredUnread", { n: done.length }));
     else clearToast();
   }
 
@@ -568,12 +577,14 @@ export function useDigestFeed(source: "rss" | "pdf", options: FeedOptions = {}) 
     if (active) return;
     active = true;
     void poll();
-    timer = window.setInterval(poll, POLL_MS);
+    // 标签页在后台时暂停轮询，回到前台立即补一次。
+    stopPolling = visibleInterval(() => void poll(), POLL_MS);
   }
 
   function pause() {
     active = false;
-    window.clearInterval(timer);
+    stopPolling?.();
+    stopPolling = null;
   }
 
   function start() {

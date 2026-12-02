@@ -6,6 +6,7 @@ import LoadMore from "../components/LoadMore.vue";
 import PageState from "../components/PageState.vue";
 import { useDigestFeed, type FeedFilter } from "../composables/useDigestFeed";
 import { useDigestSearch } from "../composables/useDigestSearch";
+import { t, type MessageKey } from "../i18n";
 import { useSessionStore } from "../stores/session";
 import type { Digest } from "../types";
 import { journalName, preferenceKey } from "../utils";
@@ -34,28 +35,31 @@ const searchInput = ref("");
 /** 当前生效的搜索词（来自地址栏 ?q=），只在本页处于前台时更新，缓存期间保持不变。 */
 const activeQuery = ref("");
 
-const filters: Array<{ value: FeedFilter; label: string }> = [
-  { value: "all", label: "全部" },
-  { value: "interested", label: "★ 感兴趣" },
-  { value: "favorite", label: "⚑ 收藏" },
-  { value: "disliked", label: "⊘ 不喜欢" },
+const filters: Array<{ value: FeedFilter; label: MessageKey }> = [
+  { value: "all", label: "messages.filterAll" },
+  { value: "interested", label: "messages.filterInterested" },
+  { value: "favorite", label: "messages.filterFavorite" },
+  { value: "disliked", label: "messages.filterDisliked" },
 ];
-const emptyTexts: Record<FeedFilter, [string, string]> = {
-  all: ["暂无订阅文章", "点击“获取最新”开始抓取订阅内容"],
-  interested: ["还没有感兴趣的文章", "在文章卡片上点“★ 感兴趣”即可收进这里"],
-  favorite: ["还没有收藏", "在文章卡片上点“⚐ 收藏”，之后可以在这里找到（含 PDF 总结）"],
-  disliked: ["没有标为不喜欢的文章", "标为不喜欢的文章会从订阅列表隐藏，可以在这里找回"],
+const emptyTexts: Record<FeedFilter, [MessageKey, MessageKey]> = {
+  all: ["messages.emptyAll", "messages.emptyAllHint"],
+  interested: ["messages.emptyInterested", "messages.emptyInterestedHint"],
+  favorite: ["messages.emptyFavorite", "messages.emptyFavoriteHint"],
+  disliked: ["messages.emptyDisliked", "messages.emptyDislikedHint"],
 };
-const empty = computed(() => emptyTexts[filter.value]);
+const empty = computed(() => emptyTexts[filter.value].map((key) => t(key)));
 /** "全部"按期刊分组时用服务端 journal-stats（真实篇数，展开时分页加载）；其它筛选在已加载条目里分组。 */
 const serverGroups = computed(() => grouped.value && filter.value === "all");
 
 const subtitle = computed(() => {
-  const mode = filter.value === "all" ? (grouped.value ? "按期刊分组" : "按时间排序") : filters.find((item) => item.value === filter.value)?.label;
+  const label = filters.find((item) => item.value === filter.value)?.label;
+  const mode = filter.value === "all"
+    ? t(grouped.value ? "messages.modeGrouped" : "messages.modeTimeline")
+    : label ? t(label) : "";
   const total = feed.total.value;
-  if (total == null) return `${mode} · 已加载 ${feed.timeline.value.length} 篇`;
-  const unread = feed.unread.value ? ` · ${feed.unread.value} 篇未读` : "";
-  return `${mode} · 共 ${total} 篇${unread}`;
+  if (total == null) return t("messages.loaded", { mode, n: feed.timeline.value.length });
+  const unread = feed.unread.value ? t("messages.unreadSuffix", { n: feed.unread.value }) : "";
+  return t("messages.total", { mode, n: total }) + unread;
 });
 
 function groupKey(digest: Digest): string {
@@ -94,7 +98,9 @@ const groups = computed<GroupView[]>(() => {
   for (const stat of feed.journals.value) {
     const items = byKey.get(stat.key) || [];
     const total = Math.max(stat.total, items.length);
-    result.push({ key: stat.key, title: stat.title, total, unread: Math.max(0, stat.total - stat.read), items });
+    // 后端对没有期刊名的分组返回固定中文标题，这里换成当前语言的文案。
+    const title = !stat.key || stat.title === "未标注期刊" ? t("common.unknownJournal") : stat.title;
+    result.push({ key: stat.key, title, total, unread: Math.max(0, stat.total - stat.read), items });
   }
   return result;
 });
@@ -166,30 +172,30 @@ function clearSearch() {
 }
 
 const searchSummary = computed(() => {
-  if (search.loading.value) return "正在搜索…";
+  if (search.loading.value) return t("messages.searching");
   const count = search.items.value.length;
-  if (search.aiRanked.value) return `AI 精排后保留 ${count} 篇（候选 ${search.candidateCount.value} 篇）`;
-  return count ? `关键词匹配 ${count} 篇` : "";
+  if (search.aiRanked.value) return t("messages.aiRanked", { n: count, c: search.candidateCount.value });
+  return count ? t("messages.keywordHits", { n: count }) : "";
 });
 
 async function removeSearchResult(digest: Digest) {
   try {
     const undo = await search.remove(digest);
     feed.showToast({
-      message: "已删除",
-      actionLabel: "撤销",
+      message: t("common.deleted"),
+      actionLabel: t("common.undo"),
       action: () => {
-        feed.showToast({ message: "正在恢复…" });
+        feed.showToast({ message: t("common.restoring") });
         undo().then(
-          () => feed.flash("已撤销删除"),
+          () => feed.flash(t("common.undoneDelete")),
           (failure: unknown) => {
-            feed.error.value = failure instanceof Error ? failure.message : "撤销失败";
+            feed.error.value = failure instanceof Error ? failure.message : t("common.undoFailed");
           },
         );
       },
     });
   } catch (failure) {
-    feed.error.value = failure instanceof Error ? failure.message : "删除失败";
+    feed.error.value = failure instanceof Error ? failure.message : t("common.deleteFailed");
   }
 }
 
@@ -203,17 +209,17 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
 <template>
   <section class="page">
     <header class="page-header">
-      <div><h1>订阅</h1><p>{{ activeQuery ? `搜索：${activeQuery}` : subtitle }}</p></div>
+      <div><h1>{{ t("messages.title") }}</h1><p>{{ activeQuery ? t("messages.searchActive", { q: activeQuery }) : subtitle }}</p></div>
       <div class="header-actions">
-        <button type="button" @click="feed.refresh">刷新</button>
-        <button class="primary" type="button" @click="feed.trigger">获取最新</button>
+        <button type="button" @click="feed.refresh">{{ t("common.refresh") }}</button>
+        <button class="primary" type="button" @click="feed.trigger">{{ t("messages.fetch") }}</button>
         <details ref="menu" class="menu">
-          <summary aria-label="更多操作">•••</summary>
+          <summary :aria-label="t('messages.more')" :title="t('messages.more')">•••</summary>
           <div>
-            <button type="button" @click="runMenu(toggleGrouping)">{{ grouped ? "取消期刊分组" : "按期刊分组" }}</button>
-            <button v-if="grouped" type="button" @click="runMenu(() => setAllCollapsed(true))">折叠全部分组</button>
-            <button v-if="grouped" type="button" @click="runMenu(() => setAllCollapsed(false))">展开全部分组</button>
-            <button type="button" @click="runMenu(feed.markAllRead)">已加载的全部标为已读</button>
+            <button type="button" @click="runMenu(toggleGrouping)">{{ grouped ? t("messages.ungroup") : t("messages.group") }}</button>
+            <button v-if="grouped" type="button" @click="runMenu(() => setAllCollapsed(true))">{{ t("messages.collapseAll") }}</button>
+            <button v-if="grouped" type="button" @click="runMenu(() => setAllCollapsed(false))">{{ t("messages.expandAll") }}</button>
+            <button type="button" @click="runMenu(feed.markAllRead)">{{ t("messages.markAllRead") }}</button>
           </div>
         </details>
       </div>
@@ -224,11 +230,11 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
         v-model="searchInput"
         type="search"
         enterkeyhint="search"
-        placeholder="搜索标题、关键词、摘要"
-        aria-label="搜索订阅文章"
+        :placeholder="`${t('messages.searchPlaceholder')}  /`"
+        :aria-label="t('messages.searchAria')"
       />
-      <button class="primary" type="submit" :disabled="!searchInput.trim()">搜索</button>
-      <button v-if="activeQuery" type="button" @click="clearSearch">返回列表</button>
+      <button class="primary" type="submit" :disabled="!searchInput.trim()">{{ t("messages.search") }}</button>
+      <button v-if="activeQuery" type="button" @click="clearSearch">{{ t("messages.backToList") }}</button>
     </form>
 
     <PageState
@@ -236,32 +242,32 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
       :toast="feed.toast.value"
       :progress="feed.progress.value"
       :pending-count="activeQuery ? 0 : feed.pending.value.length"
-      progress-label="RSS 抓取中"
+      :progress-label="t('feed.rssProgress')"
       @apply-pending="feed.revealPending"
     />
 
-    <section v-if="activeQuery" class="search-results" aria-label="搜索结果">
+    <section v-if="activeQuery" class="search-results" :aria-label="t('messages.resultsAria')">
       <div class="search-summary">
         <span>{{ searchSummary }}</span>
         <button
           v-if="search.items.value.length && !search.aiRanked.value"
           type="button"
           :disabled="search.ranking.value || search.loading.value"
-          title="用 AI 按与搜索词的相关度重新排序，并去掉不相关的结果"
+          :title="t('messages.aiRankHint')"
           @click="search.aiRank"
-        >{{ search.ranking.value ? "AI 精排中…" : "AI 精排" }}</button>
+        >{{ search.ranking.value ? t("messages.aiRanking") : t("messages.aiRank") }}</button>
       </div>
       <div v-if="search.loading.value" class="skeleton-list"><div v-for="i in 3" :key="i" class="skeleton-card"></div></div>
       <div v-else-if="!search.items.value.length && !search.error.value" class="empty-state">
-        <strong>没有找到相关文章</strong>
-        <span>换个关键词试试；搜索范围是订阅文章（不含已标为不喜欢的）</span>
+        <strong>{{ t("messages.noResults") }}</strong>
+        <span>{{ t("messages.noResultsHint") }}</span>
       </div>
       <div v-else class="digest-list">
         <DigestCard
           v-for="digest in search.items.value"
           :key="digest.filename"
           :digest="digest"
-          @open="feed.open"
+          @open="(digest) => feed.open(digest, search.items.value)"
           @flags="search.updateFlags"
           @remove="removeSearchResult"
         />
@@ -269,7 +275,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
     </section>
 
     <template v-else>
-      <div class="segmented" role="group" aria-label="订阅筛选">
+      <div class="segmented" role="group" :aria-label="t('messages.filterAria')">
         <button
           v-for="item in filters"
           :key="item.value"
@@ -277,7 +283,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
           :aria-pressed="filter === item.value"
           type="button"
           @click="filter = item.value"
-        >{{ item.label }}</button>
+        >{{ t(item.label) }}</button>
       </div>
       <div v-if="feed.loading.value" class="skeleton-list"><div v-for="i in 5" :key="i" class="skeleton-card"></div></div>
       <div v-else-if="!feed.timeline.value.length && !groups.length" class="empty-state"><strong>{{ empty[0] }}</strong><span>{{ empty[1] }}</span></div>
@@ -285,7 +291,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
         <section v-for="group in groups" :key="group.key" class="digest-group">
           <button class="group-header" type="button" :aria-expanded="isOpen(group)" @click="toggleGroup(group)">
             <span>{{ group.title }}</span>
-            <small>{{ group.unread ? `${group.unread} 未读 · ` : "" }}{{ group.total }} 篇</small>
+            <small>{{ group.unread ? t("messages.groupUnread", { n: group.unread }) : "" }}{{ t("common.articles", { n: group.total }) }}</small>
             <span>{{ feed.groupLoading.value.has(group.key) ? "…" : isOpen(group) ? "▾" : "▸" }}</span>
           </button>
           <div v-if="isOpen(group)" class="digest-list">
@@ -293,7 +299,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
               v-for="digest in group.items"
               :key="digest.filename"
               :digest="digest"
-              @open="feed.open"
+              @open="(item) => feed.open(item, group.items)"
               @flags="feed.updateFlags"
               @remove="feed.remove"
             />
@@ -303,7 +309,7 @@ onBeforeUnmount(() => document.removeEventListener("pointerdown", closeMenuOnOut
               type="button"
               :disabled="feed.groupLoading.value.has(group.key)"
               @click="feed.loadGroup(group.key)"
-            >{{ feed.groupLoading.value.has(group.key) ? "加载中…" : `再加载一些（还有 ${group.total - group.items.length} 篇）` }}</button>
+            >{{ feed.groupLoading.value.has(group.key) ? t("more.loading") : t("messages.groupMore", { n: group.total - group.items.length }) }}</button>
           </div>
         </section>
         <LoadMore

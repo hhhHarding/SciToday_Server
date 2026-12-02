@@ -1,7 +1,19 @@
+import { locale, t } from "./i18n";
 import type { Digest } from "./types";
 
-export function displayTitle(digest: Digest): string {
-  return digest.cn_title || digest.title || "无标题";
+type Titled = Pick<Digest, "title" | "cn_title">;
+
+/** 主标题跟随界面语言：中文界面优先译名，英文界面优先原文标题。 */
+export function displayTitle(digest: Titled): string {
+  const primary = locale.value === "en" ? digest.title || digest.cn_title : digest.cn_title || digest.title;
+  return primary || t("common.untitled");
+}
+
+/** 与主标题不同的另一种语言的标题；两者相同或缺失时为空。 */
+export function secondaryTitle(digest: Titled): string {
+  const primary = displayTitle(digest);
+  const other = locale.value === "en" ? digest.cn_title : digest.title;
+  return other && other !== primary ? other : "";
 }
 
 export function displayTime(value: string): string {
@@ -10,7 +22,7 @@ export function displayTime(value: string): string {
 }
 
 export function journalName(digest: Digest): string {
-  return digest.journal?.trim() || "未分类";
+  return digest.journal?.trim() || t("common.unknownJournal");
 }
 
 export function preferenceKey(tenant: string, name: string): string {

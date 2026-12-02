@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { setLocale } from "./i18n";
 import type { Digest } from "./types";
-import { displayTime, displayTitle, runPool, uploadId } from "./utils";
+import { displayTime, displayTitle, runPool, secondaryTitle, uploadId } from "./utils";
 
 const digest = {
   filename: "digest.html",
@@ -47,5 +48,18 @@ describe("runPool", () => {
     const worker = vi.fn();
     await runPool([], 4, worker);
     expect(worker).not.toHaveBeenCalled();
+  });
+});
+
+describe("locale-aware titles", () => {
+  afterEach(() => setLocale("zh"));
+
+  it("puts the English title first in English mode", () => {
+    expect(secondaryTitle(digest)).toBe("English");
+    setLocale("en");
+    expect(displayTitle(digest)).toBe("English");
+    expect(secondaryTitle(digest)).toBe("中文标题");
+    expect(displayTitle({ title: "", cn_title: "只有中文" })).toBe("只有中文");
+    expect(secondaryTitle({ title: "", cn_title: "只有中文" })).toBe("");
   });
 });

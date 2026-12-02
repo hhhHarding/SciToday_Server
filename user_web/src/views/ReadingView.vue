@@ -4,6 +4,7 @@ import DigestCard from "../components/DigestCard.vue";
 import LoadMore from "../components/LoadMore.vue";
 import PageState from "../components/PageState.vue";
 import { useDigestFeed } from "../composables/useDigestFeed";
+import { t } from "../i18n";
 import { uploadPdf } from "../upload";
 
 const feed = useDigestFeed("pdf");
@@ -17,14 +18,14 @@ async function upload(files: FileList | null) {
   let completed = 0;
   try {
     for (const file of Array.from(files)) {
-      uploadProgress.value = `正在上传 ${file.name}（${completed + 1}/${files.length}）`;
+      uploadProgress.value = t("reading.uploadingFile", { name: file.name, i: completed + 1, n: files.length });
       await uploadPdf(file);
       completed += 1;
     }
-    feed.flash(`已上传 ${completed} 个 PDF，正在启动扫描`);
+    feed.flash(t("reading.uploaded", { n: completed }));
     await feed.trigger();
   } catch (reason) {
-    feed.error.value = reason instanceof Error ? reason.message : "PDF 上传失败";
+    feed.error.value = reason instanceof Error ? reason.message : t("upload.failed");
   } finally {
     uploading.value = false;
     uploadProgress.value = "";
@@ -37,7 +38,7 @@ onMounted(feed.start);
 <template>
   <section class="page">
     <header class="page-header">
-      <div><h1>PDF 总结</h1><p>上传的 PDF · {{ feed.total.value ?? feed.timeline.value.length }} 篇</p></div>
+      <div><h1>{{ t("reading.title") }}</h1><p>{{ t("reading.subtitle", { n: feed.total.value ?? feed.timeline.value.length }) }}</p></div>
       <div class="header-actions">
         <input
           ref="picker"
@@ -49,12 +50,12 @@ onMounted(feed.start);
           multiple
           @change="upload(($event.target as HTMLInputElement).files)"
         />
-        <button type="button" :disabled="uploading" @click="picker?.click()">上传 PDF</button>
-        <button class="primary" type="button" :disabled="uploading" @click="feed.trigger">扫描</button>
+        <button type="button" :disabled="uploading" @click="picker?.click()">{{ t("reading.upload") }}</button>
+        <button class="primary" type="button" :disabled="uploading" @click="feed.trigger">{{ t("reading.scan") }}</button>
       </div>
     </header>
     <div v-if="uploading" class="progress-card">
-      <div><strong>PDF 上传中</strong><span>{{ uploadProgress }}</span></div>
+      <div><strong>{{ t("reading.uploadingTitle") }}</strong><span>{{ uploadProgress }}</span></div>
       <progress></progress>
     </div>
     <PageState
@@ -62,11 +63,11 @@ onMounted(feed.start);
       :toast="feed.toast.value"
       :progress="feed.progress.value"
       :pending-count="feed.pending.value.length"
-      progress-label="PDF 处理中"
+      :progress-label="t('feed.pdfProgress')"
       @apply-pending="feed.revealPending"
     />
     <div v-if="feed.loading.value" class="skeleton-list"><div v-for="i in 5" :key="i" class="skeleton-card"></div></div>
-    <div v-else-if="!feed.timeline.value.length" class="empty-state"><strong>暂无 PDF 总结</strong><span>上传 PDF 后启动扫描</span></div>
+    <div v-else-if="!feed.timeline.value.length" class="empty-state"><strong>{{ t("reading.empty") }}</strong><span>{{ t("reading.emptyHint") }}</span></div>
     <template v-else>
       <div class="digest-list">
         <DigestCard

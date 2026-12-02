@@ -1,5 +1,6 @@
 import { mount } from "@vue/test-utils";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { setLocale } from "../i18n";
 import DigestCard from "./DigestCard.vue";
 import type { Digest } from "../types";
 
@@ -36,5 +37,20 @@ describe("DigestCard", () => {
       digest,
       { interested: true },
     ]);
+  });
+});
+
+describe("DigestCard in English", () => {
+  afterEach(() => setLocale("zh"));
+
+  it("translates the interface but keeps both article titles", () => {
+    setLocale("en");
+    const wrapper = mount(DigestCard, { props: { digest } });
+    expect(wrapper.find("h3").text()).toBe("Paper");
+    expect(wrapper.find(".card-subtitle").text()).toBe("论文");
+    const labels = wrapper.findAll("[data-action]").map((button) => button.attributes("data-action"));
+    expect(labels).toEqual(["interested", "favorite", "disliked", "read", "remove"]);
+    expect(wrapper.text()).toContain("Interested");
+    expect(wrapper.text()).not.toContain("感兴趣");
   });
 });

@@ -2,6 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from "vue";
 import { useRouter } from "vue-router";
 import { api, jsonBody } from "../api";
+import PreferenceToggles from "../components/PreferenceToggles.vue";
+import { formatDateTime, t } from "../i18n";
+import { visibleInterval } from "../visibility";
 import { useSessionStore } from "../stores/session";
 import type { Feed } from "../types";
 
@@ -32,7 +35,7 @@ const saving = ref("");
 const message = ref("");
 const error = ref("");
 const opmlFile = ref<HTMLInputElement | null>(null);
-let timer = 0;
+let stopStatusPolling: (() => void) | null = null;
 
 const schedule = reactive({ rss: 30, pdf: 5, enabled: true });
 const recommendation = ref(70);
@@ -57,7 +60,7 @@ function showSuccess(value: string) {
   error.value = "";
 }
 function showError(reason: unknown) {
-  error.value = reason instanceof Error ? reason.message : "操作失败";
+  error.value = reason instanceof Error ? reason.message : t("common.operationFailed");
   message.value = "";
 }
 async function loadStatus() {
@@ -107,7 +110,7 @@ async function saveSchedule() {
         enabled: schedule.enabled,
       }),
     });
-    showSuccess("定时配置已保存");
+    showSuccess(t("settings.scheduleSaved"));
     await loadStatus();
   } catch (reason) {
     showError(reason);
@@ -122,7 +125,7 @@ async function saveRecommendation() {
       method: "PATCH",
       body: jsonBody({ interest_score_threshold: Number(recommendation.value) }),
     });
-    showSuccess("个性化推荐设置已保存");
+    showSuccess(t("settings.recommendationSaved"));
   } catch (reason) {
     showError(reason);
   } finally {
@@ -139,7 +142,7 @@ async function saveAi(test = false) {
         body: jsonBody(aiConfig),
       },
     );
-    showSuccess(result.message || (test ? "AI API 测试成功" : "AI 配置已保存"));
+    showSuccess(result.message || (test ? t("settings.aiTestOk") : t("settings.aiSaved")));
   } catch (reason) {
     showError(reason);
   } finally {
@@ -153,7 +156,7 @@ async function savePrompts() {
       method: "POST",
       body: jsonBody({ ai: prompts }),
     });
-    showSuccess("提示词已保存");
+    showSuccess(t("settings.promptsSaved"));
   } catch (reason) {
     showError(reason);
   } finally {
@@ -171,7 +174,7 @@ async function addFeed() {
     newFeed.title = "";
     newFeed.url = "";
     feeds.value = await api<Feed[]>("/api/feeds");
-    showSuccess("RSS 源已添加");
+    showSuccess(t("settings.feedAdded"));
   } catch (reason) {
     showError(reason);
   } finally {
@@ -196,7 +199,7 @@ async function saveFeed(feed: Feed) {
     });
     feeds.value = await api<Feed[]>("/api/feeds");
     editingFeed.value = "";
-    showSuccess("RSS 源已更新");
+    showSuccess(t("settings.feedUpdated"));
   } catch (reason) {
     showError(reason);
   } finally {
@@ -204,11 +207,11 @@ async function saveFeed(feed: Feed) {
   }
 }
 async function deleteFeed(feed: Feed) {
-  if (!confirm(`删除 RSS 源“${feed.title || feed.url}”？`)) return;
+  if (!confirm(t("settings.feedDeleteConfirm", { name: feed.title || feed.url }))) return;
   try {
     await api(`/api/feeds?url=${encodeURIComponent(feed.url)}`, { method: "DELETE" });
     feeds.value = feeds.value.filter((item) => item.url !== feed.url);
-    showSuccess("RSS 源已删除");
+    showSuccess(t("settings.feedDeleted"));
   } catch (reason) {
     showError(reason);
   }
@@ -224,7 +227,7 @@ async function importOpml(files: FileList | null) {
       body: form,
     });
     feeds.value = await api<Feed[]>("/api/feeds");
-    showSuccess(`已导入 ${result.count} 个 RSS 源`);
+    showSuccess(t("settings.opmlImported", { n: result.count }));
   } catch (reason) {
     showError(reason);
   } finally {
@@ -240,7 +243,7 @@ async function restoreAll() {
         method: "POST",
       });
     }
-    showSuccess(deleted.items.length ? `已恢复 ${deleted.items.length} 条摘要` : "没有可恢复的摘要");
+    showSuccess(deleted.items.length ? t("settings.restored", { n: deleted.items.length }) : t("settings.nothingToRestore"));
   } catch (reason) {
     showError(reason);
   } finally {
@@ -248,11 +251,11 @@ async function restoreAll() {
   }
 }
 async function resetPrivateData() {
-  if (!confirm("确定删除当前账号的私人摘要数据并重置收录状态吗？此操作不可撤销。")) return;
+  if (!confirm(t("settings.resetConfirm"))) return;
   saving.value = "reset";
   try {
     const result = await api<{ count: number }>("/api/reset", { method: "POST" });
-    showSuccess(`已重置并删除 ${result.count} 条摘要`);
+    showSuccess(t("settings.resetDone", { n: result.count }));
     await loadStatus();
   } catch (reason) {
     showError(reason);
@@ -266,117 +269,123 @@ async function logout() {
 }
 onMounted(() => {
   void load();
-  timer = window.setInterval(loadStatus, 10000);
+  // 只在页面可见时刷新状态。
+  stopStatusPolling = visibleInterval(() => void loadStatus(), 10000);
 });
-onBeforeUnmount(() => window.clearInterval(timer));
+onBeforeUnmount(() => stopStatusPolling?.());
 </script>
 
 <template>
   <section class="page settings-page">
-    <header class="page-header"><div><h1>设置</h1><p>{{ session.principal?.display_name }} · {{ session.principal?.tenant_id }}</p></div></header>
+    <header class="page-header"><div><h1>{{ t("settings.title") }}</h1><p>{{ session.principal?.display_name }} · {{ session.principal?.tenant_id }}</p></div></header>
     <div v-if="message" class="banner notice-banner">{{ message }}</div>
     <div v-if="error" class="banner error-banner">{{ error }}</div>
     <div v-if="loading" class="detail-loading"><div class="spinner"></div></div>
     <template v-else>
       <section class="settings-card status-card">
-        <div><span>定时任务</span><strong>{{ status?.enabled ? "运行中" : "已暂停" }}</strong></div>
-        <div><span>订阅源</span><strong>{{ status?.feeds_count ?? feeds.length }}</strong></div>
-        <div><span>摘要</span><strong>{{ status?.inbox_summaries ?? "—" }}</strong></div>
-        <div><span>PDF</span><strong>{{ status?.pdf_count ?? "—" }}</strong></div>
-        <p>上次运行：{{ status?.last_run || "从未运行" }}</p>
+        <div><span>{{ t("settings.statusSchedule") }}</span><strong>{{ status?.enabled ? t("settings.statusRunning") : t("settings.statusPaused") }}</strong></div>
+        <div><span>{{ t("settings.statusFeeds") }}</span><strong>{{ status?.feeds_count ?? feeds.length }}</strong></div>
+        <div><span>{{ t("settings.statusDigests") }}</span><strong>{{ status?.inbox_summaries ?? "—" }}</strong></div>
+        <div><span>{{ t("settings.statusPdf") }}</span><strong>{{ status?.pdf_count ?? "—" }}</strong></div>
+        <p>{{ t("settings.lastRun", { t: status?.last_run || t("settings.neverRun") }) }}</p>
+      </section>
+
+      <section class="settings-card appearance-card">
+        <h2>{{ t("settings.appearance") }}</h2>
+        <div class="settings-body"><PreferenceToggles /></div>
       </section>
 
       <details class="settings-card" open>
-        <summary>定时任务设置</summary>
+        <summary>{{ t("settings.schedule") }}</summary>
         <div class="settings-body">
-          <label class="switch-row"><input v-model="schedule.enabled" type="checkbox" />启用定时任务</label>
+          <label class="switch-row"><input v-model="schedule.enabled" type="checkbox" />{{ t("settings.scheduleEnabled") }}</label>
           <div class="field-grid">
-            <label>RSS 间隔（分）<input v-model.number="schedule.rss" type="number" min="1" /></label>
-            <label>PDF 间隔（分）<input v-model.number="schedule.pdf" type="number" min="1" /></label>
+            <label>{{ t("settings.rssInterval") }}<input v-model.number="schedule.rss" type="number" min="1" /></label>
+            <label>{{ t("settings.pdfInterval") }}<input v-model.number="schedule.pdf" type="number" min="1" /></label>
           </div>
-          <button class="primary" type="button" :disabled="saving === 'schedule'" @click="saveSchedule">保存定时配置</button>
+          <button class="primary" type="button" :disabled="saving === 'schedule'" @click="saveSchedule">{{ t("settings.saveSchedule") }}</button>
         </div>
       </details>
 
       <details class="settings-card" open>
-        <summary>个性化推荐</summary>
+        <summary>{{ t("settings.recommendation") }}</summary>
         <div class="settings-body">
-          <label>兴趣分数阈值（0–100）<input v-model.number="recommendation" type="number" min="0" max="100" step="1" /></label>
-          <button class="primary" type="button" :disabled="saving === 'recommendation'" @click="saveRecommendation">保存推荐设置</button>
+          <label>{{ t("settings.threshold") }}<input v-model.number="recommendation" type="number" min="0" max="100" step="1" /></label>
+          <button class="primary" type="button" :disabled="saving === 'recommendation'" @click="saveRecommendation">{{ t("settings.saveRecommendation") }}</button>
         </div>
       </details>
 
       <details v-if="canWriteAi" class="settings-card">
-        <summary>AI 配置</summary>
+        <summary>{{ t("settings.ai") }}</summary>
         <div class="settings-body">
           <label>API Key<input v-model="aiConfig.api_key" type="password" autocomplete="off" /></label>
           <label>Base URL<input v-model="aiConfig.base_url" type="url" /></label>
           <label>Model<input v-model="aiConfig.model" /></label>
           <div class="button-row">
-            <button class="primary" type="button" :disabled="Boolean(saving)" @click="saveAi(false)">保存 API 配置</button>
-            <button type="button" :disabled="Boolean(saving)" @click="saveAi(true)">测试</button>
+            <button class="primary" type="button" :disabled="Boolean(saving)" @click="saveAi(false)">{{ t("settings.saveAi") }}</button>
+            <button type="button" :disabled="Boolean(saving)" @click="saveAi(true)">{{ t("settings.testAi") }}</button>
           </div>
         </div>
       </details>
 
       <details v-if="canWriteAi" class="settings-card">
-        <summary>提示词管理</summary>
+        <summary>{{ t("settings.prompts") }}</summary>
         <div class="settings-body">
           <label>System Prompt<textarea v-model="prompts.system_prompt" rows="3"></textarea></label>
-          <label>RSS 总结提示词<textarea v-model="prompts.rss_prompt" rows="6"></textarea></label>
-          <label>PDF 总结提示词<textarea v-model="prompts.pdf_prompt" rows="6"></textarea></label>
-          <button class="primary" type="button" :disabled="saving === 'prompts'" @click="savePrompts">保存提示词</button>
+          <label>{{ t("settings.rssPrompt") }}<textarea v-model="prompts.rss_prompt" rows="6"></textarea></label>
+          <label>{{ t("settings.pdfPrompt") }}<textarea v-model="prompts.pdf_prompt" rows="6"></textarea></label>
+          <button class="primary" type="button" :disabled="saving === 'prompts'" @click="savePrompts">{{ t("settings.savePrompts") }}</button>
         </div>
       </details>
 
       <details class="settings-card" open>
-        <summary>RSS 源（{{ feedQuery ? `${visibleFeeds.length} / ${feeds.length}` : feeds.length }}）</summary>
+        <summary>{{ t("settings.feeds", { n: feedQuery ? `${visibleFeeds.length} / ${feeds.length}` : feeds.length }) }}</summary>
         <div class="settings-body">
           <input ref="opmlFile" class="visually-hidden" type="file" tabindex="-1" aria-hidden="true" accept=".opml,.xml,text/xml" @change="importOpml(($event.target as HTMLInputElement).files)" />
-          <button type="button" @click="opmlFile?.click()">从 OPML 文件导入</button>
+          <button type="button" @click="opmlFile?.click()">{{ t("settings.importOpml") }}</button>
           <form class="feed-form" @submit.prevent="addFeed">
-            <input v-model="newFeed.title" placeholder="名称" />
+            <input v-model="newFeed.title" :placeholder="t('settings.feedName')" />
             <input v-model="newFeed.url" type="url" required placeholder="RSS URL" />
-            <button class="primary" type="submit" :disabled="saving === 'feed'">添加</button>
+            <button class="primary" type="submit" :disabled="saving === 'feed'">{{ t("settings.addFeed") }}</button>
           </form>
           <input
             v-if="feeds.length > 5"
             v-model="feedQuery"
             type="search"
-            placeholder="按名称或地址筛选订阅源"
-            aria-label="筛选 RSS 源"
+            :placeholder="t('settings.feedFilter')"
+            :aria-label="t('settings.feedFilterAria')"
           />
           <div class="feed-list">
             <template v-for="feed in visibleFeeds" :key="feed.url">
               <form v-if="editingFeed === feed.url" class="feed-edit" @submit.prevent="saveFeed(feed)">
-                <input v-model="feedDraft.title" placeholder="名称（留空则用域名）" aria-label="RSS 源名称" />
-                <input v-model="feedDraft.url" type="url" required placeholder="RSS URL" aria-label="RSS 地址" />
+                <input v-model="feedDraft.title" :placeholder="t('settings.feedNameEdit')" :aria-label="t('settings.feedNameAria')" />
+                <input v-model="feedDraft.url" type="url" required placeholder="RSS URL" :aria-label="t('settings.feedUrlAria')" />
                 <div class="button-row">
-                  <button class="primary" type="submit" :disabled="saving === 'feed-edit'">保存</button>
-                  <button type="button" @click="cancelEditFeed">取消</button>
+                  <button class="primary" type="submit" :disabled="saving === 'feed-edit'">{{ t("common.save") }}</button>
+                  <button type="button" @click="cancelEditFeed">{{ t("common.cancel") }}</button>
                 </div>
               </form>
               <div v-else>
-                <span><strong>{{ feed.title || "未命名" }}</strong><small>{{ feed.url }}</small></span>
+                <span><strong>{{ feed.title || t("settings.feedUnnamed") }}</strong><small>{{ feed.url }}</small></span>
                 <span class="feed-actions">
-                  <button type="button" @click="startEditFeed(feed)">编辑</button>
-                  <button class="danger-text" type="button" @click="deleteFeed(feed)">删除</button>
+                  <button type="button" @click="startEditFeed(feed)">{{ t("common.edit") }}</button>
+                  <button class="danger-text" type="button" @click="deleteFeed(feed)">{{ t("common.delete") }}</button>
                 </span>
               </div>
             </template>
-            <p v-if="feedQuery && !visibleFeeds.length" class="feed-empty">没有匹配“{{ feedQuery }}”的订阅源</p>
+            <p v-if="feedQuery && !visibleFeeds.length" class="feed-empty">{{ t("settings.feedNoMatch", { q: feedQuery }) }}</p>
           </div>
         </div>
       </details>
 
       <section class="settings-card danger-zone">
-        <h2>数据与会话</h2>
+        <h2>{{ t("settings.data") }}</h2>
         <div class="button-row">
-          <button type="button" :disabled="saving === 'restore'" @click="restoreAll">撤销全部删除</button>
-          <button v-if="canAdmin" class="danger" type="button" :disabled="saving === 'reset'" @click="resetPrivateData">删除私人数据并重置</button>
-          <button type="button" @click="logout">退出登录</button>
+          <button type="button" :disabled="saving === 'restore'" @click="restoreAll">{{ t("settings.restoreAll") }}</button>
+          <button v-if="canAdmin" class="danger" type="button" :disabled="saving === 'reset'" @click="resetPrivateData">{{ t("settings.reset") }}</button>
+          <button type="button" @click="logout">{{ t("settings.logout") }}</button>
         </div>
-        <small>会话到期时间：{{ session.principal ? new Date(session.principal.expires_at * 1000).toLocaleString() : "—" }}</small>
+        <small>{{ t("settings.sessionExpires", { t: session.principal ? formatDateTime(session.principal.expires_at) : "—" }) }}</small>
       </section>
     </template>
   </section>

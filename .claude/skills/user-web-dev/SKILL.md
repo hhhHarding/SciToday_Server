@@ -44,7 +44,10 @@ description: 启动、联调并在浏览器里验证 SciToday 用户端网页（
 
 1. 桌面宽度截图 + `resize_window` preset=`mobile`（375×812）截图；断点在 `styles.css` 的 `max-width: 760px`。
    测完 `resize_window` preset=`desktop` 复位。
-2. 深色模式：`resize_window` colorScheme=`dark` / `light` 各看一次（样式全部走 `:root` CSS 变量）。
+2. 配色与语言：用侧栏底部的切换（或设置页"外观与语言"）把白天/夜晚各看一次，再切到"跟随系统"配合
+   `resize_window` colorScheme=`dark`/`light` 确认媒体查询生效；中文/English 各看一次，英文文案更长，重点看手机宽度下
+   按钮、筛选、卡片操作是否换行。偏好存在 localStorage，测完切回中文 + 跟随系统。
+   快捷键用 `computer` key 发送（`?` 直接发 `?`，不要发 `shift+slash`），焦点不能在输入框里。
 3. 涉及的交互真实点一遍（乐观更新、撤销、错误提示、加载/空状态）。撤销窗口只有 8 秒，
    用 `javascript_tool` 在一次调用里完成"操作 → 等待 → 点撤销 → 读状态"，分多次工具调用会超时。
    浏览器面板隐藏时 rAF 被节流，Vue `<Transition>` 会停在 enter/leave 中间态；看静态效果时临时注入
@@ -55,6 +58,7 @@ description: 启动、联调并在浏览器里验证 SciToday 用户端网页（
 5. 在 `user_web/` 下：`npm run typecheck`、`npm test`；发布前 `npm run build`
    （或 `user_web\build.ps1`：npm ci → typecheck → test → build）。
 6. 新增纯逻辑（utils、composable、api 封装）要补 vitest；组件交互用 `@vue/test-utils`。
+   改动语言相关的测试用 `setLocale("en")`，并在 `afterEach` 里 `setLocale("zh")` 复位（其他测试按中文断言）。
 
 ## 5. 代码约定
 
@@ -71,7 +75,13 @@ description: 启动、联调并在浏览器里验证 SciToday 用户端网页（
   删除/恢复用 `publishDigestSync()` 广播，否则其他缓存页面会显示旧状态。
 - 本地偏好存 `localStorage`，键名必须用 `preferenceKey(tenant, name)` 按租户隔离；
   聊天记录在 IndexedDB（`chatDb.ts`），键为 `tenant:filename`。
-- 界面文案为中文；颜色只用 CSS 变量，不要写死色值（深色模式会坏）。
+- 界面文案一律用 `i18n` 的 `t(key, params)`，`zh.ts`/`en.ts` 同时加键（`en` 的类型强制键一致，测试检查占位符一致）；
+  只翻译界面，抓取/AI 内容保持原样，标题用 `displayTitle`/`secondaryTitle`（随语言切换中英文标题）。
+  在事件回调里生成的 toast 文案按当时语言固定，模板和 computed 里的会随切换更新。
+- 颜色只用 CSS 变量，不要写死色值。夜晚配色在 `styles.css` 顶部两处（`[data-theme="dark"]` 和媒体查询）定义，需同步修改。
+- 渲染 AI/抓取文本用 `RichText` 组件（`richText.ts` 解析，渲染函数生成节点，只允许 http/https 链接），不要用 `v-html`。
+- 轮询一律用 `visibility.ts` 的 `visibleInterval()`，标签页隐藏时自动暂停。
+- 新的列表卡片操作按钮要带 `data-action`，否则键盘快捷键找不到它。
 - 生产由后端在 `/user/` 托管 `user_web/dist`，与 `/api` 同源；Vite `base` 为 `/user/`，路由用 `createWebHistory("/user/")`。
 
 ## 6. 后端接口速查（user_web 可用）

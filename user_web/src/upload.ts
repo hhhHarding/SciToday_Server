@@ -1,4 +1,5 @@
 import { api } from "./api";
+import { t } from "./i18n";
 import type { UploadResponse } from "./types";
 import { uploadId } from "./utils";
 
@@ -6,7 +7,7 @@ const CHUNK_BYTES = 8 * 1024 * 1024;
 
 export async function uploadPdf(file: File): Promise<string> {
   if (!file.name.toLowerCase().endsWith(".pdf")) {
-    throw new Error(`${file.name} 不是 PDF 文件`);
+    throw new Error(t("upload.notPdf", { name: file.name }));
   }
   if (file.size <= CHUNK_BYTES) {
     const form = new FormData();
@@ -16,7 +17,7 @@ export async function uploadPdf(file: File): Promise<string> {
       body: form,
     });
     if (!result.ok || !result.paths[0]) {
-      throw new Error(result.errors[0]?.error || "PDF 上传失败");
+      throw new Error(result.errors[0]?.error || t("upload.failed"));
     }
     return result.paths[0];
   }
@@ -39,9 +40,9 @@ export async function uploadPdf(file: File): Promise<string> {
       method: "POST",
       body: form,
     });
-    if (!result.ok) throw new Error(result.errors[0]?.error || "PDF 分片上传失败");
+    if (!result.ok) throw new Error(result.errors[0]?.error || t("upload.chunkFailed"));
     if (result.paths[0]) serverFilename = result.paths[0];
   }
-  if (!serverFilename) throw new Error("PDF 分片上传未完成");
+  if (!serverFilename) throw new Error(t("upload.incomplete"));
   return serverFilename;
 }

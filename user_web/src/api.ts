@@ -1,3 +1,5 @@
+import { t } from "./i18n";
+
 export class ApiError extends Error {
   constructor(
     public status: number,
@@ -66,12 +68,12 @@ export async function loginWithToken(token: string): Promise<unknown> {
 }
 
 function friendlyError(status: number, code: string): string {
-  if (status === 401) return "登录已失效，请重新登录";
-  if (status === 403 && code === "csrf_failed") return "页面安全凭据已失效，请刷新后重试";
-  if (status === 403) return "当前账号没有执行此操作的权限";
-  if (status === 409) return "任务正在运行，请稍后再试";
-  if (status === 429) return "操作过于频繁，请稍后再试";
-  return code || `请求失败（${status}）`;
+  if (status === 401) return t("api.unauthorized");
+  if (status === 403 && code === "csrf_failed") return t("api.csrf");
+  if (status === 403) return t("api.forbidden");
+  if (status === 409) return t("api.conflict");
+  if (status === 429) return t("api.rateLimited");
+  return code || t("api.failed", { status });
 }
 
 export function jsonBody(value: unknown): string {
