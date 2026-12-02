@@ -1569,6 +1569,9 @@ def api_admin_metrics():
 @app.route("/api/digests")
 def api_digests():
     n = request.args.get("limit", type=int)
+    offset = request.args.get("offset", 0, type=int) or 0
+    if offset < 0:
+        return jsonify({"error": "offset 不能为负数"}), 400
     source = request.args.get("source") or None
     recommendation = (request.args.get("recommendation") or "").strip().lower() or None
     if recommendation not in {None, "any", "ai", "explore"}:
@@ -1590,6 +1593,7 @@ def api_digests():
         disliked_only=disliked_only,
         exclude_disliked=exclude_disliked,
         favorite_only=favorite_only,
+        offset=offset,
     ))
 
 

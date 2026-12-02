@@ -6885,6 +6885,8 @@ def _digest_row_to_dict(row):
         "recommendation_type": row[15] or "",
         "interest_profile_version": int(row[16] or 0),
         "scored_at": int(row[17] or 0),
+        # 与 digests.journal_group_key 列同算法，客户端据此把卡片归入 journal-stats 的分组。
+        "journal_group_key": _journal_group_key(row[5]),
     }
 
 
@@ -7206,11 +7208,12 @@ def ai_search_digests(query, candidate_filenames=None, ai_rank=True):
 def get_recent_digests(limit=None, source=None, recommendation=None,
                        journal_group_key=None, interested_only=False,
                        disliked_only=False, exclude_disliked=False,
-                       favorite_only=False):
+                       favorite_only=False, offset=0):
     if limit is not None:
         limit = int(limit)
         if limit <= 0:
             limit = None
+    offset = max(0, int(offset or 0))
     try:
         _sync_digest_index()
         con = _digest_db()
@@ -7240,8 +7243,11 @@ def get_recent_digests(limit=None, source=None, recommendation=None,
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         limit_clause = ""
         if limit is not None:
-            limit_clause = "LIMIT ?"
-            params.append(limit)
+            limit_clause = "LIMIT ? OFFSET ?"
+            params.extend((limit, offset))
+        elif offset:
+            limit_clause = "LIMIT -1 OFFSET ?"
+            params.append(offset)
         rows = con.execute(f"""SELECT {_DIGEST_SELECT_COLUMNS} FROM digests
             {where}
             ORDER BY created_ts DESC, id DESC
@@ -7274,6 +7280,7 @@ def get_recent_digests(limit=None, source=None, recommendation=None,
             digest["is_read"] = False
             digest["favorite"] = False
             digest["deleted"] = False
+            digest["journal_group_key"] = _journal_group_key(digest.get("journal"))
             digests.append(digest)
             if limit is not None and len(digests) >= limit:
                 break
@@ -7296,11 +7303,14 @@ def get_digest_stats(source=None, exclude_disliked=False, favorite_only=False):
     row = con.execute(
         f"SELECT COUNT(*), COALESCE(SUM(is_read),0) FROM digests {where}", params
     ).fetchone()
+    # 全表最大 id（含已删除），作为 /api/digests/updates 的起始 cursor。
+    cursor = con.execute("SELECT COALESCE(MAX(id),0) FROM digests").fetchone()[0]
     con.close()
     return {
         "source": source or "",
         "total": int(row[0] or 0),
         "read": int(row[1] or 0),
+        "cursor": int(cursor or 0),
     }
 
 
@@ -7320,9 +7330,10 @@ def get_journal_stats(source=None):
     where = "WHERE " + " AND ".join(base)
     rows = con.execute(
         f"""SELECT journal_group_key, MAX(journal), COUNT(*),
-            COALESCE(SUM(is_read),0)
+            COALESCE(SUM(is_read),0), COALESCE(MAX(created_ts),0)
             FROM digests {visible_where}
-            GROUP BY journal_group_key""",
+            GROUP BY journal_group_key
+            ORDER BY MAX(created_ts) DESC""",
         params,
     ).fetchall()
     interested_row = con.execute(
@@ -7339,6 +7350,7 @@ def get_journal_stats(source=None):
         "title": (_clean_journal_name(r[1]) or "未标注期刊") if r[1] else "未标注期刊",
         "total": int(r[2] or 0),
         "read": int(r[3] or 0),
+        "latest_ts": int(r[4] or 0),
     } for r in rows]
     return {
         "interested": {
@@ -7400,6 +7412,7 @@ def get_digest_updates(after=0, limit=50, source=None):
             "recommendation_type": r[16] or "",
             "interest_profile_version": int(r[17] or 0),
             "scored_at": int(r[18] or 0),
+            "journal_group_key": _journal_group_key(r[6]),
         })
     return {"cursor": cursor, "items": items}
 

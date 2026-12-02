@@ -15,6 +15,7 @@ const digest: Digest = {
   disliked: false,
   interested: false,
   is_read: false,
+  favorite: false,
   relevance_score: 80,
   novelty_score: 70,
   final_score: 77,

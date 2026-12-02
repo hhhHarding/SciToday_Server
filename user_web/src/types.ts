@@ -18,10 +18,69 @@ export interface Digest {
   disliked: boolean;
   interested: boolean;
   is_read: boolean;
+  /** 收藏（后端列名 read_later）。 */
+  favorite: boolean;
   relevance_score: number | null;
   novelty_score: number | null;
   final_score: number | null;
   recommendation_type: string;
+  /** 与 /api/digests/journal-stats 的分组 key 相同。 */
+  journal_group_key?: string;
+}
+
+export type DigestFlags = Pick<Digest, "interested" | "disliked" | "is_read" | "favorite">;
+
+export interface DigestStats {
+  source: string;
+  total: number;
+  read: number;
+  /** 全表最大 id，作为 /api/digests/updates 的起始 cursor。 */
+  cursor: number;
+}
+
+export interface JournalGroupStat {
+  key: string;
+  title: string;
+  total: number;
+  read: number;
+  latest_ts?: number;
+}
+
+export interface JournalStats {
+  interested: JournalGroupStat;
+  disliked: JournalGroupStat;
+  journals: JournalGroupStat[];
+}
+
+export interface DigestUpdates {
+  cursor: number;
+  items: Digest[];
+}
+
+export interface SearchResponse {
+  query: string;
+  candidate_count: number;
+  ai_ranked: boolean;
+  items: Digest[];
+}
+
+export interface WeightedTerm {
+  name: string;
+  weight: number;
+}
+
+export interface InterestProfile {
+  profile: {
+    summary: string;
+    topics: WeightedTerm[];
+    journals: WeightedTerm[];
+    keywords: WeightedTerm[];
+    methods: WeightedTerm[];
+    exploration_directions: string[];
+  };
+  version: number;
+  generated_ts: number;
+  active_count: number;
 }
 
 export interface DigestContent {

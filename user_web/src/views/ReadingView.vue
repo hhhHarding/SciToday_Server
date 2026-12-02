@@ -1,17 +1,14 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
-import { useRouter } from "vue-router";
 import DigestCard from "../components/DigestCard.vue";
+import LoadMore from "../components/LoadMore.vue";
 import PageState from "../components/PageState.vue";
 import { useDigestFeed } from "../composables/useDigestFeed";
-import type { Digest } from "../types";
 import { uploadPdf } from "../upload";
 
-const router = useRouter();
 const feed = useDigestFeed("pdf");
 const uploading = ref(false);
 const uploadProgress = ref("");
-const lastDeleted = ref("");
 const picker = ref<HTMLInputElement | null>(null);
 
 async function upload(files: FileList | null) {
@@ -34,21 +31,13 @@ async function upload(files: FileList | null) {
     if (picker.value) picker.value.value = "";
   }
 }
-async function open(digest: Digest) {
-  if (!digest.is_read) await feed.updateFlags(digest, { is_read: true });
-  await router.push(`/digest/${encodeURIComponent(digest.filename)}`);
-}
-function remove(digest: Digest) {
-  lastDeleted.value = digest.filename;
-  void feed.remove(digest);
-}
 onMounted(feed.start);
 </script>
 
 <template>
   <section class="page">
     <header class="page-header">
-      <div><h1>阅读</h1><p>PDF 总结 · {{ feed.digests.value.length }} 篇</p></div>
+      <div><h1>PDF 总结</h1><p>上传的 PDF · {{ feed.total.value ?? feed.timeline.value.length }} 篇</p></div>
       <div class="header-actions">
         <input
           ref="picker"
@@ -70,22 +59,32 @@ onMounted(feed.start);
     </div>
     <PageState
       :error="feed.error.value"
-      :notice="feed.notice.value"
+      :toast="feed.toast.value"
       :progress="feed.progress.value"
+      :pending-count="feed.pending.value.length"
       progress-label="PDF 处理中"
-      @undo="feed.restore(lastDeleted)"
+      @apply-pending="feed.revealPending"
     />
     <div v-if="feed.loading.value" class="skeleton-list"><div v-for="i in 5" :key="i" class="skeleton-card"></div></div>
-    <div v-else-if="!feed.digests.value.length" class="empty-state"><strong>暂无 PDF 总结</strong><span>上传 PDF 后启动扫描</span></div>
-    <div v-else class="digest-list">
-      <DigestCard
-        v-for="digest in feed.digests.value"
-        :key="digest.filename"
-        :digest="digest"
-        @open="open"
-        @flags="feed.updateFlags"
-        @remove="remove"
+    <div v-else-if="!feed.timeline.value.length" class="empty-state"><strong>暂无 PDF 总结</strong><span>上传 PDF 后启动扫描</span></div>
+    <template v-else>
+      <div class="digest-list">
+        <DigestCard
+          v-for="digest in feed.timeline.value"
+          :key="digest.filename"
+          :digest="digest"
+          @open="feed.open"
+          @flags="feed.updateFlags"
+          @remove="feed.remove"
+        />
+      </div>
+      <LoadMore
+        :loading="feed.loadingMore.value"
+        :has-more="feed.hasMore.value"
+        :shown="feed.timeline.value.length"
+        :total="feed.total.value"
+        @more="feed.loadMore"
       />
-    </div>
+    </template>
   </section>
 </template>

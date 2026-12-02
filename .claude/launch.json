@@ -1,0 +1,54 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "scitoday-dev-api",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "tools/dev_backend.py"
+      ],
+      "port": 5299
+    },
+    {
+      "name": "user-web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "user_web",
+        "run",
+        "dev"
+      ],
+      "port": 5173
+    },
+    {
+      "name": "scitoday-dev-api-alt",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "tools/dev_backend.py",
+        "--port",
+        "5298"
+      ],
+      "port": 5298
+    },
+    {
+      "name": "user-web-alt",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "user_web",
+        "run",
+        "dev",
+        "--",
+        "--port",
+        "5174",
+        "--host",
+        "127.0.0.1"
+      ],
+      "port": 5174,
+      "env": {
+        "SCITODAY_API_TARGET": "http://127.0.0.1:5298"
+      },
+      "url": "http://127.0.0.1:5174"
+    }
+  ]
+}

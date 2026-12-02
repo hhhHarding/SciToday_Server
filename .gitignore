@@ -36,6 +36,7 @@ deploy/scitoday.env
 /frp/ssh/
 
 # Runtime data
+/.dev-data/
 *.db
 *.db-*
 *.sqlite

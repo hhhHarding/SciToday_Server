@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { api, jsonBody } from "../api";
 import { clearChat, loadChat, saveChat } from "../chatDb";
+import { saveFlags } from "../digestSync";
 import { useSessionStore } from "../stores/session";
 import type { ChatMessage, ChatResponse, DigestContent } from "../types";
 import { uploadPdf } from "../upload";
@@ -51,10 +52,8 @@ async function toggle(kind: "interested" | "disliked") {
   if (patch.interested) patch.disliked = false;
   if (patch.disliked) patch.interested = false;
   try {
-    flags.value = await api<typeof flags.value>(
-      `/api/digests/${encodeURIComponent(filename.value)}/flags`,
-      { method: "PATCH", body: jsonBody(patch) },
-    );
+    // saveFlags 会广播给缓存中的列表页，返回列表时卡片状态已同步。
+    flags.value = { ...flags.value, ...(await saveFlags(filename.value, patch)) };
   } catch (reason) {
     error.value = reason instanceof Error ? reason.message : "偏好更新失败";
   }

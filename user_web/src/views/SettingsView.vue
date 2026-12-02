@@ -39,6 +39,16 @@ const recommendation = ref(70);
 const aiConfig = reactive({ api_key: "", base_url: "", model: "" });
 const prompts = reactive({ system_prompt: "", rss_prompt: "", pdf_prompt: "" });
 const newFeed = reactive({ title: "", url: "" });
+const feedQuery = ref("");
+const editingFeed = ref("");
+const feedDraft = reactive({ title: "", url: "" });
+const visibleFeeds = computed(() => {
+  const q = feedQuery.value.trim().toLowerCase();
+  if (!q) return feeds.value;
+  return feeds.value.filter(
+    (feed) => feed.title.toLowerCase().includes(q) || feed.url.toLowerCase().includes(q),
+  );
+});
 const canWriteAi = computed(() => session.canWriteAi);
 const canAdmin = computed(() => session.canAdminTenant);
 
@@ -162,6 +172,31 @@ async function addFeed() {
     newFeed.url = "";
     feeds.value = await api<Feed[]>("/api/feeds");
     showSuccess("RSS 源已添加");
+  } catch (reason) {
+    showError(reason);
+  } finally {
+    saving.value = "";
+  }
+}
+function startEditFeed(feed: Feed) {
+  editingFeed.value = feed.url;
+  feedDraft.title = feed.title;
+  feedDraft.url = feed.url;
+}
+function cancelEditFeed() {
+  editingFeed.value = "";
+}
+async function saveFeed(feed: Feed) {
+  if (!feedDraft.url.trim()) return;
+  saving.value = "feed-edit";
+  try {
+    await api("/api/feeds", {
+      method: "PATCH",
+      body: jsonBody({ old_url: feed.url, title: feedDraft.title.trim(), url: feedDraft.url.trim() }),
+    });
+    feeds.value = await api<Feed[]>("/api/feeds");
+    editingFeed.value = "";
+    showSuccess("RSS 源已更新");
   } catch (reason) {
     showError(reason);
   } finally {
@@ -295,7 +330,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
       </details>
 
       <details class="settings-card" open>
-        <summary>RSS 源（{{ feeds.length }}）</summary>
+        <summary>RSS 源（{{ feedQuery ? `${visibleFeeds.length} / ${feeds.length}` : feeds.length }}）</summary>
         <div class="settings-body">
           <input ref="opmlFile" class="visually-hidden" type="file" tabindex="-1" aria-hidden="true" accept=".opml,.xml,text/xml" @change="importOpml(($event.target as HTMLInputElement).files)" />
           <button type="button" @click="opmlFile?.click()">从 OPML 文件导入</button>
@@ -304,11 +339,32 @@ onBeforeUnmount(() => window.clearInterval(timer));
             <input v-model="newFeed.url" type="url" required placeholder="RSS URL" />
             <button class="primary" type="submit" :disabled="saving === 'feed'">添加</button>
           </form>
+          <input
+            v-if="feeds.length > 5"
+            v-model="feedQuery"
+            type="search"
+            placeholder="按名称或地址筛选订阅源"
+            aria-label="筛选 RSS 源"
+          />
           <div class="feed-list">
-            <div v-for="feed in feeds" :key="feed.url">
-              <span><strong>{{ feed.title || "未命名" }}</strong><small>{{ feed.url }}</small></span>
-              <button class="danger-text" type="button" @click="deleteFeed(feed)">删除</button>
-            </div>
+            <template v-for="feed in visibleFeeds" :key="feed.url">
+              <form v-if="editingFeed === feed.url" class="feed-edit" @submit.prevent="saveFeed(feed)">
+                <input v-model="feedDraft.title" placeholder="名称（留空则用域名）" aria-label="RSS 源名称" />
+                <input v-model="feedDraft.url" type="url" required placeholder="RSS URL" aria-label="RSS 地址" />
+                <div class="button-row">
+                  <button class="primary" type="submit" :disabled="saving === 'feed-edit'">保存</button>
+                  <button type="button" @click="cancelEditFeed">取消</button>
+                </div>
+              </form>
+              <div v-else>
+                <span><strong>{{ feed.title || "未命名" }}</strong><small>{{ feed.url }}</small></span>
+                <span class="feed-actions">
+                  <button type="button" @click="startEditFeed(feed)">编辑</button>
+                  <button class="danger-text" type="button" @click="deleteFeed(feed)">删除</button>
+                </span>
+              </div>
+            </template>
+            <p v-if="feedQuery && !visibleFeeds.length" class="feed-empty">没有匹配“{{ feedQuery }}”的订阅源</p>
           </div>
         </div>
       </details>

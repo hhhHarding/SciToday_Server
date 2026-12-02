@@ -6,9 +6,9 @@ import { useSessionStore } from "../stores/session";
 const route = useRoute();
 const session = useSessionStore();
 const items = [
-  { to: "/messages", label: "消息", icon: "✉" },
+  { to: "/messages", label: "订阅", icon: "✉" },
   { to: "/recommendation", label: "推荐", icon: "★" },
-  { to: "/reading", label: "阅读", icon: "▤" },
+  { to: "/reading", label: "PDF", icon: "▤" },
   { to: "/settings", label: "设置", icon: "⚙" },
 ];
 const detail = computed(() => route.name === "digest");
@@ -26,7 +26,13 @@ const detail = computed(() => route.name === "digest");
       </nav>
     </aside>
     <main class="app-content" :class="{ 'detail-content': detail }">
-      <RouterView />
+      <!-- 列表页保持存活：从文章返回时不重新加载，滚动位置由 scrollMemory 还原。 -->
+      <RouterView v-slot="{ Component, route: current }">
+        <KeepAlive :max="4">
+          <component :is="Component" v-if="current.meta.keepAlive" :key="String(current.name)" />
+        </KeepAlive>
+        <component :is="Component" v-if="!current.meta.keepAlive" :key="current.fullPath" />
+      </RouterView>
     </main>
     <nav v-if="!detail" class="mobile-nav" aria-label="主导航">
       <RouterLink v-for="item in items" :key="item.to" :to="item.to">

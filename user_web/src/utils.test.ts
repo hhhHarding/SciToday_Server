@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Digest } from "./types";
-import { displayTime, displayTitle, uploadId } from "./utils";
+import { displayTime, displayTitle, runPool, uploadId } from "./utils";
 
 const digest = {
   filename: "digest.html",
@@ -24,5 +24,28 @@ describe("display helpers", () => {
     expect(uploadId(new File([], "paper.pdf"))).toBe(
       "00000001000000020000000300000004",
     );
+  });
+});
+
+describe("runPool", () => {
+  it("processes every item without exceeding the concurrency limit", async () => {
+    let active = 0;
+    let peak = 0;
+    const seen: number[] = [];
+    await runPool([1, 2, 3, 4, 5, 6, 7], 3, async (item) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      seen.push(item);
+      active -= 1;
+    });
+    expect(seen.sort()).toEqual([1, 2, 3, 4, 5, 6, 7]);
+    expect(peak).toBe(3);
+  });
+
+  it("resolves immediately for an empty list", async () => {
+    const worker = vi.fn();
+    await runPool([], 4, worker);
+    expect(worker).not.toHaveBeenCalled();
   });
 });
