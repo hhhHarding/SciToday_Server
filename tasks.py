@@ -22,7 +22,7 @@ from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 
 import feedparser
@@ -207,6 +207,14 @@ ARTICLE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 ARTICLE_MAX_ABSTRACT_CHARS = 6000
 ARTICLE_MIN_ABSTRACT_CHARS = 40
 NO_ABSTRACT_MESSAGE = "未获取到摘要内容"
+# 文章页不拦截脚本、且 <meta> 中带完整摘要的出版社，收到 RSS 时直接抓页面。
+# 只加入实测可用的站点；Elsevier/Wiley/Springer 页面会被 Cloudflare 等拦截，不要加。
+DIRECT_ABSTRACT_DOMAINS = ("nature.com",)
+_GENERIC_PAGE_DESCRIPTION_SOURCES = frozenset({
+    "meta:og:description",
+    "meta:twitter:description",
+    "meta:description",
+})
 GLM_READER_HOST = "open.bigmodel.cn"
 GLM_READER_BASE_PATH = "/api/paas/v4"
 GLM_READER_TIMEOUT_SECONDS = 20
@@ -227,6 +235,18 @@ RSS_NOT_MODIFIED_STATUSES = frozenset({204, 304})
 WILEY_PUBLISHER_KEY = "wiley"
 WILEY_403_MIN_SECONDS = 24 * 60 * 60
 WILEY_403_MAX_SECONDS = 7 * 24 * 60 * 60
+# Springer 旧的 link.springer.com/search.rss 订阅地址对脚本返回 "Client Challenge"。
+# 运营者配置免费的 Springer Nature Meta API key 后，这类订阅源改走 Meta API（自带摘要）。
+# 免费额度 500 次/天：每个期刊每次抓取只发 1 个请求，且至少间隔 2 小时。
+SPRINGER_API_KEY_ENV = "RSSAI_SPRINGER_API_KEY"
+SPRINGER_META_API_URL = "https://api.springernature.com/meta/v2/json"
+# 免费套餐单页上限 25 条（p=50 会返回 403 "premium feature"）。
+SPRINGER_META_PAGE_SIZE = 25
+SPRINGER_META_MIN_INTERVAL_SECONDS = 2 * 60 * 60
+SPRINGER_META_ABSTRACT_SOURCE = "springer_meta"
+SPRINGER_KEY_HINT = (
+    f"Springer 旧 RSS 已拦截脚本，配置 {SPRINGER_API_KEY_ENV} 后改用 Springer Meta API"
+)
 RSS_FETCH_CONFIG_DEFAULTS = {
     "rss_min_interval_minutes": RSS_MIN_INTERVAL_SECONDS // 60,
     "rss_default_interval_minutes": RSS_DEFAULT_INTERVAL_SECONDS // 60,
@@ -1207,6 +1227,28 @@ _RSS_METADATA_LINE = re.compile(
     r"source|journal|author(?:\(s\)|s)?|doi|volume|issue|pages?|copyright)\s*[:：]",
     re.I,
 )
+# Wiley 等出版社的 description 只是一行卷期信息，例如
+# "Journal of Metamorphic Geology, Volume 44, Issue 9, Page 683-726, November 2026."
+_RSS_CITATION_LINE = re.compile(
+    r"^[^.!?]{1,200}?,\s*(?:volume\s+\d+[^.!?]*|early\s*view|online\s+first|"
+    r"ahead\s+of\s+print)\.?$",
+    re.I,
+)
+# content:encoded 中常见的小节标题；只有 abstract/summary/摘要 属于摘要本身。
+_RSS_CONTENT_HEADING = re.compile(
+    r"^(abstract|summary|摘要|key\s*points?|highlights?|plain\s+language\s+summary|"
+    r"graphical\s+abstract|significance(?:\s+statement)?|key\s*words?|"
+    r"introduction|references?|figures?(?:\s+and\s+tables?)?|"
+    r"supplementary\s+(?:information|materials?)|acknowledg(?:e)?ments?|"
+    r"conclusions?)\s*[:：.]?$",
+    re.I,
+)
+_RSS_CONTENT_INLINE_ABSTRACT = re.compile(r"^(?:abstract|摘要)\s*[:：]\s*(\S.*)$", re.I)
+_RSS_CONTENT_ABSTRACT_LABELS = frozenset({"abstract", "summary", "摘要"})
+# 没有 "Abstract" 小节标题时，content:encoded 至少要这么长才当作完整摘要。
+RSS_CONTENT_MIN_UNLABELLED_CHARS = 300
+# content:encoded 整体超过这个长度时视为全文/整页（如 GPL），不从中取摘要。
+RSS_CONTENT_MAX_CHARS = 2 * ARTICLE_MAX_ABSTRACT_CHARS
 
 
 def _rss_summary_lines(value):
@@ -1225,8 +1267,12 @@ def _rss_summary_lines(value):
 def _extract_rss_abstract(value, title=""):
     """Extract actual prose from an RSS description, excluding bibliographic metadata."""
 
+    return _rss_abstract_from_lines(_rss_summary_lines(value), title)
+
+
+def _rss_abstract_from_lines(lines, title=""):
     candidates = []
-    for line in _rss_summary_lines(value):
+    for line in lines:
         # Some feeds flatten several labelled metadata fields into one line.
         parts = re.split(
             r"\s+(?=(?:publication\s+date|published(?:\s+(?:date|online))?|"
@@ -1237,7 +1283,7 @@ def _extract_rss_abstract(value, title=""):
         )
         for part in parts:
             part = re.sub(r"\s+", " ", part).strip()
-            if not part or _RSS_METADATA_LINE.match(part):
+            if not part or _RSS_METADATA_LINE.match(part) or _RSS_CITATION_LINE.match(part):
                 continue
             if re.fullmatch(r"(?:https?://|doi:\s*)\S+", part, flags=re.I):
                 continue
@@ -1271,6 +1317,124 @@ def _rss_abstract_for_item(item):
     if "rss_summary" in item:
         return _extract_rss_abstract(item.get("rss_summary"), item.get("title"))
     return _extract_rss_abstract(item.get("summary"), item.get("title"))
+
+
+def _rss_content_blocks(value, is_html=True):
+    """Split feed content into blank-line separated blocks of lines.
+
+    Entities stay escaped so that ``_clean_original_abstract`` can strip tags
+    first and unescape last, keeping prose such as ``δ18O < 5`` intact.
+    """
+
+    text = str(value or "").replace("\x00", "")
+    if not is_html:
+        text = html_mod.escape(text, quote=False)
+    text = re.sub(r"(?is)<\s*(script|style)\b.*?<\s*/\s*\1\s*>", " ", text)
+    text = re.sub(
+        r"(?i)<\s*/?\s*(?:p|div|ul|ol|h[1-6]|section|blockquote|table|tr)\b[^>]*>"
+        r"|<\s*br\s*/?\s*>",
+        "\n\n",
+        text,
+    )
+    text = re.sub(r"(?i)<\s*li\b[^>]*>", "\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    blocks = []
+    for raw in re.split(r"\n[ \t\r\f\v]*\n", text):
+        lines = [re.sub(r"\s+", " ", line).strip() for line in raw.splitlines()]
+        lines = [line for line in lines if line]
+        if lines:
+            blocks.append(lines)
+    return blocks
+
+
+def _extract_rss_content_abstract(value, title="", is_html=True):
+    """Return ``(abstract, labelled)`` from an entry's ``content:encoded``.
+
+    Wiley puts the full abstract there (``<h2>Abstract</h2><p>…</p>``, or a
+    ``Key Points`` list followed by an unlabelled abstract paragraph). Sections
+    such as Key Points/Highlights/Plain Language Summary are skipped, and
+    full-text content without an Abstract heading is rejected by length.
+    """
+
+    blocks = _rss_content_blocks(value, is_html=is_html)
+    if sum(len(" ".join(lines)) for lines in blocks) > RSS_CONTENT_MAX_CHARS:
+        return "", False
+    labelled_lines = None
+    unlabelled_lines = []
+    collecting = False
+    skip_next_block = False
+    for lines in blocks:
+        heading = _RSS_CONTENT_HEADING.match(lines[0])
+        inline = None if heading else _RSS_CONTENT_INLINE_ABSTRACT.match(lines[0])
+        if heading or inline:
+            if heading:
+                label = re.sub(r"\s+", " ", heading.group(1)).lower()
+                body = lines[1:]
+            else:
+                label = "abstract"
+                body = [inline.group(1), *lines[1:]]
+            collecting = False
+            skip_next_block = False
+            if label in _RSS_CONTENT_ABSTRACT_LABELS and labelled_lines is None:
+                labelled_lines = list(body)
+                collecting = True
+            elif not body:
+                # Heading-only block: its content is the following block.
+                skip_next_block = True
+            continue
+        if collecting:
+            labelled_lines.extend(lines)
+        elif skip_next_block:
+            skip_next_block = False
+        else:
+            unlabelled_lines.extend(lines)
+
+    labelled = labelled_lines is not None
+    lines = labelled_lines if labelled else unlabelled_lines
+    if not lines or len(" ".join(lines)) > ARTICLE_MAX_ABSTRACT_CHARS:
+        return "", labelled
+    return _rss_abstract_from_lines(lines, title), labelled
+
+
+def _rss_entry_abstract_fields(entry, title, summary_raw):
+    """Return the abstract fields for a new RSS item.
+
+    ``rss_abstract`` always comes from the best feed prose. When the
+    description lacks an abstract but ``content:encoded`` carries a complete
+    one (Wiley), that text is also returned as ``original_abstract`` so the
+    item gets the full AI digest without fetching the publisher page.
+    """
+
+    rss_abstract = _extract_rss_abstract(summary_raw, title)
+    summary_text = _clean_full(summary_raw)
+    promoted = ""
+    longer = ""
+    for content in getattr(entry, "content", None) or []:
+        if not isinstance(content, dict):
+            continue
+        value = str(content.get("value") or "")
+        if not value.strip() or _clean_full(value) == summary_text:
+            continue
+        is_html = "html" in str(content.get("type") or "text/html").lower()
+        abstract, labelled = _extract_rss_content_abstract(value, title, is_html=is_html)
+        if not abstract or abstract == rss_abstract:
+            continue
+        complete = labelled or (
+            not rss_abstract and len(abstract) >= RSS_CONTENT_MIN_UNLABELLED_CHARS
+        )
+        if complete and len(abstract) > len(promoted):
+            promoted = abstract
+        elif not complete and len(abstract) > max(len(longer), len(rss_abstract)):
+            longer = abstract
+
+    fields = {"rss_abstract": longer or rss_abstract}
+    if promoted:
+        fields.update({
+            "original_abstract": promoted,
+            "original_abstract_source": "rss:content",
+            "original_abstract_status": "ok",
+        })
+    return fields
 
 
 def _iter_json_objects(value):
@@ -1515,15 +1679,28 @@ def fetch_original_abstract(url):
             response.close()
 
 
+def _direct_abstract_allowed(url):
+    host = (urlsplit(str(url or "")).hostname or "").lower().rstrip(".")
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in DIRECT_ABSTRACT_DOMAINS
+    )
+
+
 def enrich_rss_item_with_original_abstract(item, config=None):
-    """Enrich one RSS item through GLM Reader; RSS prose remains the fallback."""
+    """Fill ``original_abstract`` for one RSS item.
+
+    Order: abstract already carried by the feed (``content:encoded``) → direct
+    page fetch for publishers that serve abstracts to scripts → GLM Reader.
+    RSS prose remains the fallback.
+    """
 
     item["rss_abstract"] = _rss_abstract_for_item(item)
     if str(item.get("original_abstract") or "").strip():
         item["original_abstract_attempted"] = True
         item.setdefault("original_abstract_status", "ok")
         return item
-    if item.get("glm_reader_attempted"):
+    if item.get("glm_reader_attempted") or item.get("direct_abstract_attempted"):
         return item
     cfg = config or load_config()
     rss_cfg = cfg.get("rss") or {}
@@ -1531,11 +1708,34 @@ def enrich_rss_item_with_original_abstract(item, config=None):
     item["original_abstract"] = ""
     item["original_abstract_source"] = ""
     item["original_abstract_truncated"] = False
-    if (
-        rss_cfg.get("fetch_original_abstract", True) is not True
-        or rss_cfg.get("glm_reader_enabled", True) is not True
-    ):
+    if rss_cfg.get("fetch_original_abstract", True) is not True:
         item["original_abstract_status"] = "disabled"
+        item["glm_reader_status"] = "disabled"
+        return item
+
+    article_url = str(item.get("link") or "").strip()
+    direct_status = ""
+    if article_url and _direct_abstract_allowed(article_url):
+        item["direct_abstract_attempted"] = True
+        direct = fetch_original_abstract(article_url)
+        direct_status = str(direct.get("status") or "fetch_error")
+        if direct.get("text") and direct.get("source") in _GENERIC_PAGE_DESCRIPTION_SOURCES:
+            # 更正声明等没有摘要的页面只剩站点通用描述，不能当摘要。
+            direct = {**direct, "text": ""}
+            direct_status = "not_found"
+        item["direct_abstract_status"] = direct_status
+        if direct.get("text"):
+            item["original_abstract"] = direct["text"]
+            item["original_abstract_source"] = f"direct:{direct.get('source') or 'page'}"
+            item["original_abstract_truncated"] = bool(direct.get("truncated"))
+            item["original_abstract_status"] = "ok"
+            item["article_final_url"] = direct.get("final_url") or article_url
+            return item
+
+    if rss_cfg.get("glm_reader_enabled", True) is not True:
+        item["original_abstract_status"] = (
+            f"direct_{direct_status}" if direct_status else "disabled"
+        )
         item["glm_reader_status"] = "disabled"
         return item
 
@@ -1548,7 +1748,6 @@ def enrich_rss_item_with_original_abstract(item, config=None):
         item["original_abstract_status"] = "reader_not_applicable"
         item["glm_reader_status"] = "not_applicable"
         return item
-    article_url = str(item.get("link") or "").strip()
     if not article_url:
         item["original_abstract_status"] = "no_link"
         item["glm_reader_status"] = "no_link"
@@ -4583,7 +4782,234 @@ def _fetch_exception_category(exc):
     return "network_error"
 
 
+def _springer_api_key():
+    return str(os.environ.get(SPRINGER_API_KEY_ENV) or "").strip()
+
+
+def _springer_journal_id(url):
+    """Return the journal id of a legacy ``link.springer.com/search.rss`` feed URL."""
+
+    parts = urlsplit(str(url or "").strip())
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host != "link.springer.com" or not parts.path.rstrip("/").endswith("/search.rss"):
+        return ""
+    values = parse_qs(parts.query).get("facet-journal-id") or [""]
+    journal_id = str(values[0]).strip()
+    return journal_id if journal_id.isdigit() else ""
+
+
+def _springer_text(value):
+    if isinstance(value, dict):
+        return " ".join(_springer_text(child) for child in value.values())
+    if isinstance(value, list):
+        return " ".join(_springer_text(child) for child in value)
+    return str(value or "")
+
+
+def _springer_record_entry(record):
+    """Convert one Meta API record into a feedparser-style entry."""
+
+    if not isinstance(record, dict):
+        return None
+    doi = str(record.get("doi") or "").strip()
+    title = _springer_text(record.get("title")).strip()
+    if not doi or not title:
+        return None
+    online_date = str(record.get("onlineDate") or record.get("publicationDate") or "").strip()
+    names = [
+        str(creator.get("creator") or "").strip()
+        for creator in record.get("creators") or []
+        if isinstance(creator, dict)
+    ]
+    source = ", ".join(part for part in (
+        str(record.get("publicationName") or "").strip(),
+        f"Volume {record['volume']}" if record.get("volume") else "",
+        f"Issue {record['number']}" if record.get("number") else "",
+    ) if part)
+    # 与 Elsevier RSS 相同的书目行，交给 _extract_pub_info 解析；不会被当成摘要。
+    summary = "".join(
+        f"<p>{html_mod.escape(line)}</p>"
+        for line in (
+            f"Publication date: {online_date}" if online_date else "",
+            f"Source: {source}" if source else "",
+        )
+        if line
+    )
+    entry = feedparser.FeedParserDict({
+        "id": f"doi:{doi}",
+        "title": title,
+        "link": f"https://link.springer.com/article/{doi}",
+        "summary": summary,
+        "authors": [feedparser.FeedParserDict({"name": name}) for name in names if name],
+        "published": online_date,
+        "scitoday_original_abstract": _springer_text(record.get("abstract")),
+        "scitoday_abstract_source": SPRINGER_META_ABSTRACT_SOURCE,
+    })
+    try:
+        entry["published_parsed"] = time.strptime(online_date[:10], "%Y-%m-%d")
+    except ValueError:
+        pass
+    return entry
+
+
+def _feed_entry_abstract_fields(entry):
+    """Abstract supplied by a metadata API entry, used as the item's original abstract."""
+
+    abstract = _clean_original_abstract(getattr(entry, "scitoday_original_abstract", "") or "")
+    if len(abstract) < ARTICLE_MIN_ABSTRACT_CHARS:
+        return {}
+    return {
+        "original_abstract": abstract,
+        "original_abstract_source": str(getattr(entry, "scitoday_abstract_source", "") or "feed"),
+        "original_abstract_status": "ok",
+    }
+
+
+def _fetch_springer_meta_feed(
+    feed,
+    journal_id,
+    api_key,
+    per_feed_limit,
+    since_ts=0,
+    *,
+    max_attempts=2,
+):
+    """Fetch a Springer journal's newest articles (with abstracts) from the Meta API."""
+
+    start = time.time()
+    query = f"journalid:{journal_id}"
+    if since_ts:
+        query += " onlinedatefrom:" + time.strftime("%Y-%m-%d", time.gmtime(since_ts))
+    url = SPRINGER_META_API_URL + "?" + urlencode({
+        "q": query,
+        "s": 1,
+        "p": SPRINGER_META_PAGE_SIZE,
+        "api_key": api_key,
+    })
+
+    def _safe_error(text):
+        return redact_sensitive_text(str(text)).replace(api_key, "[REDACTED]")
+
+    try:
+        response = http_get(
+            url,
+            timeout=35,
+            max_attempts=max_attempts,
+            headers={"Accept": "application/json"},
+        )
+        status = int(getattr(response, "status_code", 0) or 0)
+        common = {
+            "duration_ms": int((time.time() - start) * 1000),
+            "http_status": status,
+            # 请求地址里带 api_key，不能作为 resolved_url 写进数据库。
+            "final_url": "",
+            "retry_after_seconds": _retry_after_seconds(
+                response.headers.get("Retry-After")
+            ),
+        }
+        try:
+            if status == 404:
+                # 时间窗口内没有新文章时 Meta API 返回 404 "No data was found"。
+                return FeedFetchResult(
+                    feed=feed,
+                    category="ok",
+                    cache_hint_seconds=SPRINGER_META_MIN_INTERVAL_SECONDS,
+                    **common,
+                )
+            if status != 200:
+                return FeedFetchResult(
+                    feed=feed,
+                    category=_http_error_category(status),
+                    error=f"Springer Meta API HTTP {status}",
+                    **common,
+                )
+            payload = json.loads(response.content.decode("utf-8"))
+        finally:
+            response.close()
+        records = payload.get("records") if isinstance(payload, dict) else None
+        if not isinstance(records, list):
+            return FeedFetchResult(
+                feed=feed,
+                category="invalid_feed",
+                error="Springer Meta API 返回格式无效",
+                **common,
+            )
+
+        # Meta API 按出版日期排序；RSS 语义是"最新上线在前"，按上线日期重排。
+        candidates = [entry for entry in map(_springer_record_entry, records) if entry]
+        candidates.sort(key=lambda entry: _entry_published_ts(entry) or 0, reverse=True)
+        entries = []
+        skipped_old = 0
+        for entry in candidates:
+            published_ts = _entry_published_ts(entry)
+            if since_ts and published_ts and published_ts < since_ts:
+                skipped_old += 1
+                continue
+            entries.append(entry)
+            if len(entries) >= per_feed_limit:
+                break
+        return FeedFetchResult(
+            feed=feed,
+            entries=entries,
+            category="ok",
+            skipped_old=skipped_old,
+            cache_hint_seconds=SPRINGER_META_MIN_INTERVAL_SECONDS,
+            **common,
+        )
+    except Exception as exc:
+        return FeedFetchResult(
+            feed=feed,
+            category=_fetch_exception_category(exc),
+            error=_safe_error(exc),
+            duration_ms=int((time.time() - start) * 1000),
+        )
+
+
 def _fetch_single_feed(
+    feed,
+    per_feed_limit,
+    since_ts=0,
+    state=None,
+    *,
+    max_attempts=2,
+    session=None,
+):
+    """抓取单个订阅源，返回带 HTTP/错误分类的结构化结果。"""
+
+    journal_id = _springer_journal_id(feed.get("url"))
+    if journal_id:
+        api_key = _springer_api_key()
+        if api_key:
+            return _fetch_springer_meta_feed(
+                feed,
+                journal_id,
+                api_key,
+                per_feed_limit,
+                since_ts,
+                max_attempts=max_attempts,
+            )
+        result = _fetch_rss_feed(
+            feed,
+            per_feed_limit,
+            since_ts,
+            state,
+            max_attempts=max_attempts,
+            session=session,
+        )
+        if not result.ok:
+            result.error = f"{result.error}（{SPRINGER_KEY_HINT}）"
+        return result
+    return _fetch_rss_feed(
+        feed,
+        per_feed_limit,
+        since_ts,
+        state,
+        max_attempts=max_attempts,
+        session=session,
+    )
+
+
+def _fetch_rss_feed(
     feed,
     per_feed_limit,
     since_ts=0,
@@ -4762,7 +5188,7 @@ def collect_new(opml_path, db_path, per_feed_limit=3, progress_callback=None, si
 
                 new_items.append({
                     "feed": feed["title"], "title": title, "summary": summary,
-                    "rss_abstract": _extract_rss_abstract(summary_raw, title),
+                    **_rss_entry_abstract_fields(entry, title, summary_raw),
                     "link": link, "doi": doi, "authors": authors,
                     "first_author": authors[0] if authors else "未提供",
                     "corresponding_author": "未提供",
@@ -4770,6 +5196,7 @@ def collect_new(opml_path, db_path, per_feed_limit=3, progress_callback=None, si
                     "source_info": source_info,
                     "article_type": _classify_type(title, summary_raw, feed["title"]),
                 })
+                new_items[-1].update(_feed_entry_abstract_fields(entry))
 
     con.close()
     return new_items
@@ -5785,11 +6212,11 @@ def _shared_item_from_entry(feed, entry):
     summary = _clean(summary_raw, 1200)
     authors = _get_authors(entry)
     pub_date, source_info = _extract_pub_info(summary_raw)
-    return {
+    item = {
         "feed": feed["title"],
         "title": title,
         "summary": summary,
-        "rss_abstract": _extract_rss_abstract(summary_raw, title),
+        **_rss_entry_abstract_fields(entry, title, summary_raw),
         "link": link,
         "doi": _find_doi(title, summary_raw, link),
         "authors": authors,
@@ -5802,6 +6229,8 @@ def _shared_item_from_entry(feed, entry):
         "feed_url": feed["url"],
         "feed_title": feed["title"],
     }
+    item.update(_feed_entry_abstract_fields(entry))
+    return item
 
 
 def _store_shared_fetch_entries(con, result):
@@ -6059,6 +6488,9 @@ def run_shared_rss_ingest(progress_callback=None):
     con.close()
     digested = 0
     abstract_stats = {
+        "from_rss_content": 0,
+        "from_springer_meta": 0,
+        "from_direct_page": 0,
         "attempted": 0,
         "extracted": 0,
         "not_found": 0,
@@ -6090,8 +6522,15 @@ def run_shared_rss_ingest(progress_callback=None):
             enrich_rss_item_with_original_abstract(item, config=cfg)
             _update_shared_queue_item(queue_id, item)
             abstract_status = item.get("original_abstract_status", "")
+            abstract_source = str(item.get("original_abstract_source") or "")
             if abstract_status == "disabled":
                 abstract_stats["disabled"] += 1
+            elif item.get("original_abstract") and abstract_source.startswith("rss:"):
+                abstract_stats["from_rss_content"] += 1
+            elif item.get("original_abstract") and abstract_source == SPRINGER_META_ABSTRACT_SOURCE:
+                abstract_stats["from_springer_meta"] += 1
+            elif item.get("original_abstract") and abstract_source.startswith("direct:"):
+                abstract_stats["from_direct_page"] += 1
             elif item.get("glm_reader_attempted"):
                 abstract_stats["attempted"] += 1
                 if item.get("original_abstract"):
@@ -6143,8 +6582,18 @@ def run_shared_rss_ingest(progress_callback=None):
                 "title": item.get("title", ""), "error": str(e),
             })
     reader_suffix = ""
+    if (
+        abstract_stats["from_rss_content"]
+        or abstract_stats["from_springer_meta"]
+        or abstract_stats["from_direct_page"]
+    ):
+        reader_suffix += (
+            f"；RSS 自带摘要 {abstract_stats['from_rss_content']} 篇，"
+            f"Springer Meta API {abstract_stats['from_springer_meta']} 篇，"
+            f"直接抓页面 {abstract_stats['from_direct_page']} 篇"
+        )
     if glm_reader_stats["attempted"]:
-        reader_suffix = (
+        reader_suffix += (
             f"；智谱 Reader 成功 {glm_reader_stats['succeeded']}/"
             f"{glm_reader_stats['attempted']}"
         )

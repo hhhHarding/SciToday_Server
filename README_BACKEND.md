@@ -22,6 +22,15 @@ RSS discovery 默认按 60 分钟回退间隔运行，实际下次抓取会结�
 Wiley 任一 RSS 出现 403 时启用出版社级熔断，所有 Wiley RSS 至少暂停 24 小时，
 随后指数退避，最长 7 天。
 
+Springer 旧的 `https://link.springer.com/search.rss?...&facet-journal-id=<id>` 订阅地址
+现在对脚本返回 "Client Challenge"，抓不到条目。运营者在环境变量
+`RSSAI_SPRINGER_API_KEY` 中配置免费的 Springer Nature Meta API key（在
+dev.springernature.com 注册）后，这类订阅源自动改用 Meta API
+（`journalid:<id> onlinedatefrom:<抓取起点>`），按上线日期取最新文章，摘要直接作为原文摘要，
+不再调用智谱 Reader。免费套餐每天 500 次、单页最多 25 条；每个期刊每次抓取只发 1 个请求，
+且至少间隔 2 小时。时间窗口内没有新文章时 API 返回 404，按"无新内容"处理。未配置 key 时仍按原
+RSS 地址抓取，失败信息会提示配置该变量。key 只从环境变量读取，日志和数据库中都会打码或不写入。
+
 RSS 新条目会先从 description/summary 中剥离发布日期、来源、作者、DOI 和卷期等
 书目信息，只把剩余论文正文作为 `rss_abstract`。如果 AI 使用官方智谱通用 API
 （`https://open.bigmodel.cn/api/paas/v4`）和 GLM 模型，且

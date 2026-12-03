@@ -481,5 +481,263 @@ class ArticleAbstractFetchTests(unittest.TestCase):
         )
 
 
+LONG_ABSTRACT = (
+    "The Dinarides are a key segment of the Adria-Eurasia collision zone, but the "
+    "extent of Adriatic underthrusting along the orogen is still unclear. Here we "
+    "present a receiver function study with 193 stations and show that crustal "
+    "thickness exceeds 45 km in the External Dinarides, where δ18O < 5‰ values and "
+    "a double conversion are observed, while the Internal Dinarides thin to 30 km."
+)
+FEED = {"title": "Example Journal", "url": "https://feeds.example/rss"}
+
+
+def _rss_entry(description, content_html=None, content_plain=None):
+    """Parse one RSS item through feedparser, mirroring Wiley's feed layout."""
+
+    extra = ""
+    if content_plain is not None:
+        extra += f"<dc:description><![CDATA[{content_plain}]]></dc:description>"
+    if content_html is not None:
+        extra += f"<content:encoded><![CDATA[{content_html}]]></content:encoded>"
+    xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:content="http://purl.org/rss/1.0/modules/content/"
+     xmlns:dc="http://purl.org/dc/elements/1.1/">
+<channel><title>Example</title><item>
+<title>Paper</title>
+<link>https://agupubs.onlinelibrary.wiley.com/doi/10.1029/2026GC000001?af=R</link>
+<description><![CDATA[{description}]]></description>
+{extra}
+</item></channel></rss>"""
+    return tasks.feedparser.parse(xml.encode("utf-8")).entries[0]
+
+
+class RssContentAbstractTests(unittest.TestCase):
+    def test_wiley_citation_description_is_not_an_abstract(self):
+        for description in (
+            "Geochemistry, Geophysics, Geosystems, Volume 27, Issue 12, December 2026. ",
+            "Journal of Metamorphic Geology, Volume 44, Issue 9, Page 683-726, November 2026.",
+            "Geostandards and Geoanalytical Research, EarlyView. ",
+        ):
+            self.assertEqual(tasks._extract_rss_abstract(description, "Paper"), "")
+
+    def test_labelled_content_abstract_becomes_original_abstract(self):
+        entry = _rss_entry(
+            "Geochemistry, Geophysics, Geosystems, Volume 27, Issue 12, December 2026.",
+            content_html=(
+                f"<h2>Abstract</h2>\n<p>{LONG_ABSTRACT.replace('<', '&lt;')}</p>\n"
+                "<h2>Plain Language Summary</h2>\n<p>Lay summary that must be excluded "
+                "from the scientific abstract because it is a separate section.</p>\n"
+                "<h2>Key Points</h2>\n<ul><li>Point one is excluded.</li></ul>"
+            ),
+            content_plain=f"Abstract\n{LONG_ABSTRACT}",
+        )
+        item = tasks._shared_item_from_entry(FEED, entry)
+        self.assertEqual(item["original_abstract"], LONG_ABSTRACT)
+        self.assertEqual(item["original_abstract_source"], "rss:content")
+        self.assertEqual(item["rss_abstract"], "")
+        self.assertIn("δ18O < 5‰", item["original_abstract"])
+
+    def test_key_points_before_unlabelled_abstract_are_skipped(self):
+        entry = _rss_entry(
+            "Geostandards and Geoanalytical Research, EarlyView. ",
+            content_html=(
+                '<img src="https://example.org/toc.png" alt="toc"/>\n'
+                "<h2>Key Points</h2>\n<p>\nKey point one is not the abstract.\n"
+                "Key point two is not the abstract either.\n</p>\n<br/>\n"
+                f"<p>{LONG_ABSTRACT.replace('<', '&lt;')}</p>"
+            ),
+            content_plain=(
+                "Key Points\n\nKey point one is not the abstract.\n"
+                "Key point two is not the abstract either.\n\n\n\n\n" + LONG_ABSTRACT
+            ),
+        )
+        fields = tasks._rss_entry_abstract_fields(entry, "Paper", entry.summary)
+        self.assertEqual(fields["original_abstract"], LONG_ABSTRACT)
+        self.assertNotIn("Key point", fields["original_abstract"])
+
+    def test_teaser_identical_to_description_is_not_promoted(self):
+        teaser = (
+            "Nature Geoscience, Published online: 03 December 2026; "
+            "doi:10.1038/s41561-026-00001-1 Moist air once helped to offset the impact "
+            "of warm extremes, but that balance has flipped since around 2000."
+        )
+        entry = _rss_entry(teaser, content_html=teaser)
+        fields = tasks._rss_entry_abstract_fields(entry, "Paper", entry.summary)
+        self.assertNotIn("original_abstract", fields)
+
+    def test_unlabelled_full_text_content_is_rejected(self):
+        body = "<p>" + ("Full text paragraph with plenty of words. " * 40) + "</p>"
+        entry = _rss_entry("", content_html=body * 6)
+        fields = tasks._rss_entry_abstract_fields(entry, "Paper", entry.summary)
+        self.assertNotIn("original_abstract", fields)
+        self.assertEqual(fields["rss_abstract"], "")
+
+    def test_labelled_abstract_stops_before_figures_and_rejects_full_pages(self):
+        captions = "<h2>Figures and Tables</h2><p>Figure 1 Map of the field area.</p>"
+        page = (
+            "<p>Next article &gt;&gt;</p><h2>Abstract</h2>"
+            f"<p>{LONG_ABSTRACT.replace('<', '&lt;')}</p>{captions}"
+        )
+        fields = tasks._rss_entry_abstract_fields(
+            _rss_entry("", content_html=page), "Paper", ""
+        )
+        self.assertEqual(fields["original_abstract"], LONG_ABSTRACT)
+
+        # Whole article pages in content:encoded (e.g. GPL) are not abstract carriers.
+        full_page = page + "<h2>Methods</h2><p>" + ("Method text. " * 1200) + "</p>"
+        fields = tasks._rss_entry_abstract_fields(
+            _rss_entry("", content_html=full_page), "Paper", ""
+        )
+        self.assertNotIn("original_abstract", fields)
+
+    def test_short_unlabelled_content_only_improves_rss_abstract(self):
+        teaser = "A short publisher teaser that is long enough to count as RSS prose here."
+        description = "Teaser text that is shorter but still contains six or more words."
+        entry = _rss_entry(description, content_html=f"<p>{teaser}</p>")
+        fields = tasks._rss_entry_abstract_fields(entry, "Paper", entry.summary)
+        self.assertNotIn("original_abstract", fields)
+        self.assertEqual(fields["rss_abstract"], teaser)
+
+    def test_feed_abstract_skips_page_fetch_and_reader(self):
+        item = {
+            "title": "Paper",
+            "link": "https://www.nature.com/articles/s41561-026-00001-1",
+            "original_abstract": LONG_ABSTRACT,
+            "original_abstract_source": "rss:content",
+            "original_abstract_status": "ok",
+        }
+        with patch.object(tasks, "fetch_original_abstract") as direct, patch.object(
+            tasks, "fetch_with_glm_reader"
+        ) as reader:
+            tasks.enrich_rss_item_with_original_abstract(
+                item, config={"rss": {"fetch_original_abstract": True}}
+            )
+        direct.assert_not_called()
+        reader.assert_not_called()
+        self.assertEqual(item["original_abstract"], LONG_ABSTRACT)
+        self.assertTrue(item["original_abstract_attempted"])
+
+
+class DirectAbstractFetchTests(unittest.TestCase):
+    NATURE_URL = "https://www.nature.com/articles/s41561-026-00001-1"
+    CFG = {"rss": {"fetch_original_abstract": True, "glm_reader_enabled": True}}
+
+    def test_allowlist_matches_domain_and_subdomains_only(self):
+        self.assertTrue(tasks._direct_abstract_allowed(self.NATURE_URL))
+        self.assertTrue(tasks._direct_abstract_allowed("https://nature.com/articles/x"))
+        self.assertFalse(tasks._direct_abstract_allowed("https://evilnature.com/a"))
+        self.assertFalse(tasks._direct_abstract_allowed("https://nature.com.evil.org/a"))
+        self.assertFalse(
+            tasks._direct_abstract_allowed("https://www.sciencedirect.com/science/article/pii/S1")
+        )
+        self.assertFalse(tasks._direct_abstract_allowed(""))
+
+    def test_allowlisted_page_abstract_is_used_without_reader(self):
+        item = {"title": "Paper", "link": self.NATURE_URL, "summary": ""}
+        with patch.object(
+            tasks,
+            "fetch_original_abstract",
+            return_value={
+                "text": ABSTRACT,
+                "source": "meta:dc.description",
+                "status": "ok",
+                "final_url": self.NATURE_URL,
+                "truncated": False,
+            },
+        ) as direct, patch.object(tasks, "fetch_with_glm_reader") as reader:
+            tasks.enrich_rss_item_with_original_abstract(item, config=self.CFG)
+            # A second call (e.g. from ai_digest_one) must not refetch.
+            tasks.enrich_rss_item_with_original_abstract(item, config=self.CFG)
+        direct.assert_called_once_with(self.NATURE_URL)
+        reader.assert_not_called()
+        self.assertEqual(item["original_abstract"], ABSTRACT)
+        self.assertEqual(item["original_abstract_source"], "direct:meta:dc.description")
+        self.assertEqual(item["original_abstract_status"], "ok")
+
+    def test_direct_failure_falls_back_to_reader(self):
+        item = {"title": "Paper", "link": self.NATURE_URL, "summary": ""}
+        with patch.object(
+            tasks,
+            "fetch_original_abstract",
+            return_value={"text": "", "source": "", "status": "http_403"},
+        ), patch.object(
+            tasks,
+            "_ai_config",
+            return_value=("key", "https://open.bigmodel.cn/api/paas/v4", "glm-5.1"),
+        ), patch.object(
+            tasks,
+            "fetch_with_glm_reader",
+            return_value={
+                "status": "success",
+                "abstract": ABSTRACT,
+                "abstract_source": "markdown:abstract",
+            },
+        ) as reader:
+            tasks.enrich_rss_item_with_original_abstract(item, config=self.CFG)
+        reader.assert_called_once()
+        self.assertEqual(item["direct_abstract_status"], "http_403")
+        self.assertEqual(item["glm_reader_status"], "success")
+        self.assertEqual(item["original_abstract"], ABSTRACT)
+
+    def test_generic_page_description_is_not_an_abstract(self):
+        item = {"title": "Author Correction: Paper", "link": self.NATURE_URL, "summary": ""}
+        with patch.object(
+            tasks,
+            "fetch_original_abstract",
+            return_value={
+                "text": "Nature Communications - Author Correction: Paper title",
+                "source": "meta:twitter:description",
+                "status": "ok",
+            },
+        ), patch.object(tasks, "fetch_with_glm_reader") as reader:
+            tasks.enrich_rss_item_with_original_abstract(
+                item,
+                config={"rss": {"fetch_original_abstract": True, "glm_reader_enabled": False}},
+            )
+        reader.assert_not_called()
+        self.assertEqual(item["original_abstract"], "")
+        self.assertEqual(item["direct_abstract_status"], "not_found")
+        self.assertEqual(item["original_abstract_status"], "direct_not_found")
+
+    def test_direct_fetch_respects_switches(self):
+        item = {"title": "Paper", "link": self.NATURE_URL, "summary": ""}
+        with patch.object(tasks, "fetch_original_abstract") as direct:
+            tasks.enrich_rss_item_with_original_abstract(
+                item,
+                config={"rss": {"fetch_original_abstract": False, "glm_reader_enabled": True}},
+            )
+        direct.assert_not_called()
+        self.assertEqual(item["original_abstract_status"], "disabled")
+
+        # The Reader switch only controls the Reader fallback.
+        item = {"title": "Paper", "link": self.NATURE_URL, "summary": ""}
+        with patch.object(
+            tasks,
+            "fetch_original_abstract",
+            return_value={"text": "", "source": "", "status": "not_found"},
+        ) as direct, patch.object(tasks, "fetch_with_glm_reader") as reader:
+            tasks.enrich_rss_item_with_original_abstract(
+                item,
+                config={"rss": {"fetch_original_abstract": True, "glm_reader_enabled": False}},
+            )
+        direct.assert_called_once()
+        reader.assert_not_called()
+        self.assertEqual(item["original_abstract_status"], "direct_not_found")
+        self.assertEqual(item["glm_reader_status"], "disabled")
+
+    def test_blocked_publishers_are_not_fetched_directly(self):
+        item = {
+            "title": "Paper",
+            "link": "https://www.sciencedirect.com/science/article/pii/S0016703726007647",
+            "summary": "",
+        }
+        with patch.object(tasks, "fetch_original_abstract") as direct, patch.object(
+            tasks, "_ai_config", return_value=("", "", "")
+        ):
+            tasks.enrich_rss_item_with_original_abstract(item, config=self.CFG)
+        direct.assert_not_called()
+        self.assertEqual(item["original_abstract_status"], "reader_no_api_key")
+
+
 if __name__ == "__main__":
     unittest.main()
