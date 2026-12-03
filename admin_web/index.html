@@ -10,65 +10,103 @@
 <body>
   <aside class="sidebar">
     <div class="brand">
-      <div><strong>Sci</strong><span>Today</span></div>
-      <small>SciToday_admin</small>
+      <img src="/admin/SciToday_logo.svg" alt="" width="28" height="28">
+      <div class="brandText">
+        <strong>SciToday</strong>
+        <small>SciToday_admin 控制台</small>
+      </div>
     </div>
-    <button class="nav active" data-view="dashboard">总览</button>
-    <button class="nav" data-view="messages">RSS 消息</button>
-    <button class="nav" data-view="reading">PDF 阅读</button>
-    <button class="nav" data-view="feeds">RSS 源</button>
-    <button class="nav" data-view="settings">设置</button>
-    <button class="nav" data-view="monitor">监控</button>
-    <button class="nav" data-view="logs">日志</button>
+    <nav class="navList">
+      <button class="nav active" data-view="dashboard">总览</button>
+      <button class="nav" data-view="content">内容</button>
+      <button class="nav" data-view="feeds">RSS 源</button>
+      <button class="nav" data-view="tenants">租户</button>
+      <button class="nav" data-view="settings">设置</button>
+      <button class="nav" data-view="monitor">监控</button>
+    </nav>
+    <div class="identity">
+      <div id="authBadge" class="identityText">未登录</div>
+      <button id="switchTokenBtn" class="btn ghost small" data-action="switchToken">切换 Token</button>
+    </div>
   </aside>
 
   <main>
-    <header>
+    <header class="pageHeader">
       <div>
         <h1 id="pageTitle">总览</h1>
-        <p id="subtitle">PC 后端、本地数据库、App 心跳和 Tunnel 状态</p>
+        <p id="subtitle" class="muted"></p>
+      </div>
+      <div class="headerActions">
+        <span id="lastUpdated" class="muted small"></span>
+        <button class="btn" data-action="refresh">刷新</button>
       </div>
     </header>
 
-    <section id="loginPanel" class="panel hidden">
-      <h2>访问 Token</h2>
-      <div class="row">
-        <input id="tokenInput" type="password" placeholder="输入与 App 相同的后端 token">
-        <button id="saveTokenBtn">保存并登录</button>
+    <section id="loginPanel" class="card loginCard hidden">
+      <h2>登录控制台</h2>
+      <p id="loginHint" class="loginHint"></p>
+      <div class="inline">
+        <input id="tokenInput" type="password" autocomplete="off" placeholder="运营者 token（租户 token 只能使用总览和内容）">
+        <button class="btn primary" data-action="saveToken">登录</button>
+        <button class="btn ghost" data-action="cancelLogin">取消</button>
       </div>
     </section>
 
     <section id="dashboard" class="view"></section>
-    <section id="messages" class="view hidden"></section>
-    <section id="reading" class="view hidden"></section>
+    <section id="content" class="view hidden"></section>
     <section id="feeds" class="view hidden"></section>
+    <section id="tenants" class="view hidden"></section>
     <section id="settings" class="view hidden"></section>
     <section id="monitor" class="view hidden"></section>
-    <section id="logs" class="view hidden"></section>
   </main>
 
-  <dialog id="detailDialog">
-    <div class="dialogHeader">
+  <dialog id="detailDialog" class="wide">
+    <div class="dialogHead">
       <h2 id="detailTitle">摘要</h2>
-      <button id="closeDetailBtn">关闭</button>
+      <button class="btn ghost" data-action="closeDialog">关闭</button>
     </div>
-    <iframe id="digestFrame" title="digest"></iframe>
+    <iframe id="digestFrame" title="摘要内容" sandbox="allow-popups allow-popups-to-escape-sandbox"></iframe>
     <div class="chat">
-      <textarea id="chatInput" rows="3" placeholder="针对这篇摘要或 PDF 提问"></textarea>
-      <button id="chatSendBtn">发送</button>
+      <textarea id="chatInput" rows="2" placeholder="针对这篇摘要提问，Ctrl+Enter 发送"></textarea>
+      <button class="btn primary" data-action="sendChat">提问</button>
     </div>
-    <pre id="chatOutput"></pre>
+    <div id="chatOutput" class="chatOutput hidden"></div>
+  </dialog>
+
+  <dialog id="tenantDialog">
+    <form id="tenantForm">
+      <div class="dialogHead">
+        <h2 id="tenantDialogTitle">新建租户</h2>
+      </div>
+      <label class="field" id="tenantNameField">显示名称
+        <input id="tenantName" autocomplete="off">
+      </label>
+      <fieldset class="field">
+        <legend>Token 权限</legend>
+        <label class="check"><input type="checkbox" class="tenantScope" value="app" checked><span><b>app</b>读取、推送、上传、标记偏好</span></label>
+        <label class="check"><input type="checkbox" class="tenantScope" value="ai_config_write"><span><b>ai_config_write</b>修改 AI 连接和提示词</span></label>
+        <label class="check"><input type="checkbox" class="tenantScope" value="tenant_admin"><span><b>tenant_admin</b>清理数据、修改配置</span></label>
+      </fieldset>
+      <p class="muted small">Token 生成后只显示一次。</p>
+      <div class="dialogActions">
+        <button type="button" class="btn ghost" data-action="closeDialog">取消</button>
+        <button type="submit" class="btn primary" id="tenantSubmit">创建</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="tokenDialog">
-    <div class="dialogHeader">
-      <h2 id="tokenDialogTitle">租户 Token</h2>
-      <button id="closeTokenBtn">关闭</button>
+    <div class="dialogHead">
+      <h2 id="tokenDialogTitle">新 Token</h2>
     </div>
-    <p class="tokenWarn">此 Token 仅显示这一次，关闭后无法再次查看。请立即复制并交给对应用户。</p>
+    <p class="callout warn">这个 Token 只显示这一次，关闭后无法再查看。请立即复制并交给对应用户。</p>
     <div id="tokenDialogBody"></div>
+    <div class="dialogActions">
+      <button class="btn primary" data-action="closeDialog">我已保存</button>
+    </div>
   </dialog>
 
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   <script src="/admin/admin.js"></script>
 </body>
 </html>
