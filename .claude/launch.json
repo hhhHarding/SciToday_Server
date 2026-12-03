@@ -49,6 +49,20 @@
         "SCITODAY_API_TARGET": "http://127.0.0.1:5298"
       },
       "url": "http://127.0.0.1:5174"
+    },
+    {
+      "name": "scitoday-admin-dev",
+      "runtimeExecutable": "python",
+      "runtimeArgs": [
+        "tools/dev_backend.py",
+        "--port",
+        "5297"
+      ],
+      "port": 5297,
+      "env": {
+        "RSSAI_INSECURE_DEV_MODE": "1"
+      },
+      "url": "http://127.0.0.1:5297"
     }
   ]
 }
