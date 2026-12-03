@@ -435,6 +435,12 @@ async function refresh() {
   }
 }
 
+// 操作完成后重新加载发起操作的页面。用户已经切到别的页面时跳过：那里可能有未保存的输入，
+// 回到原页面时 setView 会重新加载。
+async function reloadView(view) {
+  if (state.view === view) await refresh();
+}
+
 // ── 总览 ────────────────────────────────────────────────
 
 function statusItem(label, kind, value, detail = "") {
@@ -551,7 +557,7 @@ async function runTask(el) {
     await api(RUN_ENDPOINTS[el.dataset.task], {method: "POST", body: "{}"});
     toast(`已提交：${label}`);
     await sleep(600);
-    await refresh();
+    await reloadView("dashboard");
   } finally {
     el.disabled = false;
   }
@@ -703,7 +709,7 @@ async function cleanupSource(source) {
     ? `，${result.events_deleted || 0} 条 RSS 事件`
     : `，${result.pending_papers_deleted || 0} 条待匹配论文`;
   toast(`${label}已清理：${result.digests_deleted || 0} 条消息${extra}，释放 ${freedMb} MB。`, "info", 6000);
-  await refresh();
+  await reloadView("content");
 }
 
 function frameMessage(text) {
@@ -897,7 +903,7 @@ async function addFeed() {
   await api("/api/feeds", {method: "POST", body: JSON.stringify({title, url})});
   state.addingFeed = false;
   toast("已添加订阅源");
-  await refresh();
+  await reloadView("feeds");
 }
 
 async function saveFeed(oldUrl) {
@@ -907,7 +913,7 @@ async function saveFeed(oldUrl) {
   });
   state.editingFeed = null;
   toast("已保存");
-  await refresh();
+  await reloadView("feeds");
 }
 
 async function deleteFeed(url) {
@@ -915,7 +921,7 @@ async function deleteFeed(url) {
   if (!window.confirm(`删除订阅源「${row ? row.title : url}」？`)) return;
   await api(`/api/feeds?url=${encodeURIComponent(url)}`, {method: "DELETE"});
   toast("已删除");
-  await refresh();
+  await reloadView("feeds");
 }
 
 async function probeFeed(button) {
@@ -929,7 +935,7 @@ async function probeFeed(button) {
   toast(result.ok
     ? `探测成功：HTTP ${result.upstream_status || "-"}，新增 ${result.new_items || 0} 篇`
     : `探测完成：${result.category || result.error || "未知错误"}，HTTP ${result.upstream_status || "-"}`, result.ok ? "info" : "error", 6000);
-  await refresh();
+  await reloadView("feeds");
 }
 
 async function importOpmlFile(file) {
@@ -943,7 +949,7 @@ async function importOpmlFile(file) {
   form.append("file", file);
   const result = await api("/api/feeds/import", {method: "POST", body: form});
   toast(`已导入，共 ${result.count ?? "?"} 个源`);
-  await refresh();
+  await reloadView("feeds");
 }
 
 // ── 租户 ────────────────────────────────────────────────
@@ -1020,7 +1026,7 @@ async function submitTenantDialog() {
   }
   $("tenantDialog").close();
   showTokenDialog(title, result.token, result.token_meta || {});
-  await refresh();
+  await reloadView("tenants");
 }
 
 function showTokenDialog(title, token, meta) {
@@ -1038,14 +1044,14 @@ async function deleteTenant(id, name) {
   if (!window.confirm(`删除租户「${name}」？\n\n会立即吊销它的全部 Token 并停止调度；数据目录保留，之后可以彻底删除或人工恢复。`)) return;
   await api(`/api/admin/tenants/${encodeURIComponent(id)}/delete`, {method: "POST", body: "{}"});
   toast(`已删除租户「${name}」`);
-  await refresh();
+  await reloadView("tenants");
 }
 
 async function purgeTenant(id, name) {
   if (!window.confirm(`彻底删除租户「${name}」？\n\n此操作不可撤销：先把该租户数据备份成 zip 放到 control/backups，然后永久删除它的数据目录和记录。`)) return;
   const result = await api(`/api/admin/tenants/${encodeURIComponent(id)}/purge`, {method: "POST", body: "{}"});
   window.alert(`已彻底删除。备份文件：\n${result.backup_path}`);
-  await refresh();
+  await reloadView("tenants");
 }
 
 // ── 设置 ────────────────────────────────────────────────
@@ -1281,12 +1287,12 @@ async function saveSettings(button) {
         }})});
       } catch (err) {
         toast(`设置已保存，但托盘设置保存失败：${err.message}`, "error", 8000);
-        await refresh();
+        await reloadView("settings");
         return;
       }
     }
     toast("设置已保存");
-    await refresh();
+    await reloadView("settings");
   } catch (err) {
     $("saveStatus").textContent = "";
     throw new Error(`保存失败：${err.message}`);
@@ -1331,7 +1337,7 @@ async function refreshTunnel(button) {
     if (status.isConnected) status.textContent = tunnelStatus || "刷新中…";
     if (url && (url !== previousUrl || tunnelStatus === "connected")) {
       toast("Quick Tunnel 地址已更新");
-      if (state.view === "settings") await refresh();
+      await reloadView("settings");
       return;
     }
   }
@@ -1356,7 +1362,7 @@ async function restartBackend(button) {
       }
       if (sawOffline || i >= 5) {
         toast("后台服务已恢复");
-        if (state.view === "settings") await refresh();
+        await reloadView("settings");
         return;
       }
     } catch (_) {
