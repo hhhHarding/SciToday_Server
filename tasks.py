@@ -207,6 +207,14 @@ ARTICLE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 ARTICLE_MAX_ABSTRACT_CHARS = 6000
 ARTICLE_MIN_ABSTRACT_CHARS = 40
 NO_ABSTRACT_MESSAGE = "未获取到摘要内容"
+# 文章页不拦截脚本、且 <meta> 中带完整摘要的出版社，收到 RSS 时直接抓页面。
+# 只加入实测可用的站点；Elsevier/Wiley/Springer 页面会被 Cloudflare 等拦截，不要加。
+DIRECT_ABSTRACT_DOMAINS = ("nature.com",)
+_GENERIC_PAGE_DESCRIPTION_SOURCES = frozenset({
+    "meta:og:description",
+    "meta:twitter:description",
+    "meta:description",
+})
 GLM_READER_HOST = "open.bigmodel.cn"
 GLM_READER_BASE_PATH = "/api/paas/v4"
 GLM_READER_TIMEOUT_SECONDS = 20
@@ -1207,6 +1215,28 @@ _RSS_METADATA_LINE = re.compile(
     r"source|journal|author(?:\(s\)|s)?|doi|volume|issue|pages?|copyright)\s*[:：]",
     re.I,
 )
+# Wiley 等出版社的 description 只是一行卷期信息，例如
+# "Journal of Metamorphic Geology, Volume 44, Issue 9, Page 683-726, November 2026."
+_RSS_CITATION_LINE = re.compile(
+    r"^[^.!?]{1,200}?,\s*(?:volume\s+\d+[^.!?]*|early\s*view|online\s+first|"
+    r"ahead\s+of\s+print)\.?$",
+    re.I,
+)
+# content:encoded 中常见的小节标题；只有 abstract/summary/摘要 属于摘要本身。
+_RSS_CONTENT_HEADING = re.compile(
+    r"^(abstract|summary|摘要|key\s*points?|highlights?|plain\s+language\s+summary|"
+    r"graphical\s+abstract|significance(?:\s+statement)?|key\s*words?|"
+    r"introduction|references?|figures?(?:\s+and\s+tables?)?|"
+    r"supplementary\s+(?:information|materials?)|acknowledg(?:e)?ments?|"
+    r"conclusions?)\s*[:：.]?$",
+    re.I,
+)
+_RSS_CONTENT_INLINE_ABSTRACT = re.compile(r"^(?:abstract|摘要)\s*[:：]\s*(\S.*)$", re.I)
+_RSS_CONTENT_ABSTRACT_LABELS = frozenset({"abstract", "summary", "摘要"})
+# 没有 "Abstract" 小节标题时，content:encoded 至少要这么长才当作完整摘要。
+RSS_CONTENT_MIN_UNLABELLED_CHARS = 300
+# content:encoded 整体超过这个长度时视为全文/整页（如 GPL），不从中取摘要。
+RSS_CONTENT_MAX_CHARS = 2 * ARTICLE_MAX_ABSTRACT_CHARS
 
 
 def _rss_summary_lines(value):
@@ -1225,8 +1255,12 @@ def _rss_summary_lines(value):
 def _extract_rss_abstract(value, title=""):
     """Extract actual prose from an RSS description, excluding bibliographic metadata."""
 
+    return _rss_abstract_from_lines(_rss_summary_lines(value), title)
+
+
+def _rss_abstract_from_lines(lines, title=""):
     candidates = []
-    for line in _rss_summary_lines(value):
+    for line in lines:
         # Some feeds flatten several labelled metadata fields into one line.
         parts = re.split(
             r"\s+(?=(?:publication\s+date|published(?:\s+(?:date|online))?|"
@@ -1237,7 +1271,7 @@ def _extract_rss_abstract(value, title=""):
         )
         for part in parts:
             part = re.sub(r"\s+", " ", part).strip()
-            if not part or _RSS_METADATA_LINE.match(part):
+            if not part or _RSS_METADATA_LINE.match(part) or _RSS_CITATION_LINE.match(part):
                 continue
             if re.fullmatch(r"(?:https?://|doi:\s*)\S+", part, flags=re.I):
                 continue
@@ -1271,6 +1305,124 @@ def _rss_abstract_for_item(item):
     if "rss_summary" in item:
         return _extract_rss_abstract(item.get("rss_summary"), item.get("title"))
     return _extract_rss_abstract(item.get("summary"), item.get("title"))
+
+
+def _rss_content_blocks(value, is_html=True):
+    """Split feed content into blank-line separated blocks of lines.
+
+    Entities stay escaped so that ``_clean_original_abstract`` can strip tags
+    first and unescape last, keeping prose such as ``δ18O < 5`` intact.
+    """
+
+    text = str(value or "").replace("\x00", "")
+    if not is_html:
+        text = html_mod.escape(text, quote=False)
+    text = re.sub(r"(?is)<\s*(script|style)\b.*?<\s*/\s*\1\s*>", " ", text)
+    text = re.sub(
+        r"(?i)<\s*/?\s*(?:p|div|ul|ol|h[1-6]|section|blockquote|table|tr)\b[^>]*>"
+        r"|<\s*br\s*/?\s*>",
+        "\n\n",
+        text,
+    )
+    text = re.sub(r"(?i)<\s*li\b[^>]*>", "\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    blocks = []
+    for raw in re.split(r"\n[ \t\r\f\v]*\n", text):
+        lines = [re.sub(r"\s+", " ", line).strip() for line in raw.splitlines()]
+        lines = [line for line in lines if line]
+        if lines:
+            blocks.append(lines)
+    return blocks
+
+
+def _extract_rss_content_abstract(value, title="", is_html=True):
+    """Return ``(abstract, labelled)`` from an entry's ``content:encoded``.
+
+    Wiley puts the full abstract there (``<h2>Abstract</h2><p>…</p>``, or a
+    ``Key Points`` list followed by an unlabelled abstract paragraph). Sections
+    such as Key Points/Highlights/Plain Language Summary are skipped, and
+    full-text content without an Abstract heading is rejected by length.
+    """
+
+    blocks = _rss_content_blocks(value, is_html=is_html)
+    if sum(len(" ".join(lines)) for lines in blocks) > RSS_CONTENT_MAX_CHARS:
+        return "", False
+    labelled_lines = None
+    unlabelled_lines = []
+    collecting = False
+    skip_next_block = False
+    for lines in blocks:
+        heading = _RSS_CONTENT_HEADING.match(lines[0])
+        inline = None if heading else _RSS_CONTENT_INLINE_ABSTRACT.match(lines[0])
+        if heading or inline:
+            if heading:
+                label = re.sub(r"\s+", " ", heading.group(1)).lower()
+                body = lines[1:]
+            else:
+                label = "abstract"
+                body = [inline.group(1), *lines[1:]]
+            collecting = False
+            skip_next_block = False
+            if label in _RSS_CONTENT_ABSTRACT_LABELS and labelled_lines is None:
+                labelled_lines = list(body)
+                collecting = True
+            elif not body:
+                # Heading-only block: its content is the following block.
+                skip_next_block = True
+            continue
+        if collecting:
+            labelled_lines.extend(lines)
+        elif skip_next_block:
+            skip_next_block = False
+        else:
+            unlabelled_lines.extend(lines)
+
+    labelled = labelled_lines is not None
+    lines = labelled_lines if labelled else unlabelled_lines
+    if not lines or len(" ".join(lines)) > ARTICLE_MAX_ABSTRACT_CHARS:
+        return "", labelled
+    return _rss_abstract_from_lines(lines, title), labelled
+
+
+def _rss_entry_abstract_fields(entry, title, summary_raw):
+    """Return the abstract fields for a new RSS item.
+
+    ``rss_abstract`` always comes from the best feed prose. When the
+    description lacks an abstract but ``content:encoded`` carries a complete
+    one (Wiley), that text is also returned as ``original_abstract`` so the
+    item gets the full AI digest without fetching the publisher page.
+    """
+
+    rss_abstract = _extract_rss_abstract(summary_raw, title)
+    summary_text = _clean_full(summary_raw)
+    promoted = ""
+    longer = ""
+    for content in getattr(entry, "content", None) or []:
+        if not isinstance(content, dict):
+            continue
+        value = str(content.get("value") or "")
+        if not value.strip() or _clean_full(value) == summary_text:
+            continue
+        is_html = "html" in str(content.get("type") or "text/html").lower()
+        abstract, labelled = _extract_rss_content_abstract(value, title, is_html=is_html)
+        if not abstract or abstract == rss_abstract:
+            continue
+        complete = labelled or (
+            not rss_abstract and len(abstract) >= RSS_CONTENT_MIN_UNLABELLED_CHARS
+        )
+        if complete and len(abstract) > len(promoted):
+            promoted = abstract
+        elif not complete and len(abstract) > max(len(longer), len(rss_abstract)):
+            longer = abstract
+
+    fields = {"rss_abstract": longer or rss_abstract}
+    if promoted:
+        fields.update({
+            "original_abstract": promoted,
+            "original_abstract_source": "rss:content",
+            "original_abstract_status": "ok",
+        })
+    return fields
 
 
 def _iter_json_objects(value):
@@ -1515,15 +1667,28 @@ def fetch_original_abstract(url):
             response.close()
 
 
+def _direct_abstract_allowed(url):
+    host = (urlsplit(str(url or "")).hostname or "").lower().rstrip(".")
+    return any(
+        host == domain or host.endswith("." + domain)
+        for domain in DIRECT_ABSTRACT_DOMAINS
+    )
+
+
 def enrich_rss_item_with_original_abstract(item, config=None):
-    """Enrich one RSS item through GLM Reader; RSS prose remains the fallback."""
+    """Fill ``original_abstract`` for one RSS item.
+
+    Order: abstract already carried by the feed (``content:encoded``) → direct
+    page fetch for publishers that serve abstracts to scripts → GLM Reader.
+    RSS prose remains the fallback.
+    """
 
     item["rss_abstract"] = _rss_abstract_for_item(item)
     if str(item.get("original_abstract") or "").strip():
         item["original_abstract_attempted"] = True
         item.setdefault("original_abstract_status", "ok")
         return item
-    if item.get("glm_reader_attempted"):
+    if item.get("glm_reader_attempted") or item.get("direct_abstract_attempted"):
         return item
     cfg = config or load_config()
     rss_cfg = cfg.get("rss") or {}
@@ -1531,11 +1696,34 @@ def enrich_rss_item_with_original_abstract(item, config=None):
     item["original_abstract"] = ""
     item["original_abstract_source"] = ""
     item["original_abstract_truncated"] = False
-    if (
-        rss_cfg.get("fetch_original_abstract", True) is not True
-        or rss_cfg.get("glm_reader_enabled", True) is not True
-    ):
+    if rss_cfg.get("fetch_original_abstract", True) is not True:
         item["original_abstract_status"] = "disabled"
+        item["glm_reader_status"] = "disabled"
+        return item
+
+    article_url = str(item.get("link") or "").strip()
+    direct_status = ""
+    if article_url and _direct_abstract_allowed(article_url):
+        item["direct_abstract_attempted"] = True
+        direct = fetch_original_abstract(article_url)
+        direct_status = str(direct.get("status") or "fetch_error")
+        if direct.get("text") and direct.get("source") in _GENERIC_PAGE_DESCRIPTION_SOURCES:
+            # 更正声明等没有摘要的页面只剩站点通用描述，不能当摘要。
+            direct = {**direct, "text": ""}
+            direct_status = "not_found"
+        item["direct_abstract_status"] = direct_status
+        if direct.get("text"):
+            item["original_abstract"] = direct["text"]
+            item["original_abstract_source"] = f"direct:{direct.get('source') or 'page'}"
+            item["original_abstract_truncated"] = bool(direct.get("truncated"))
+            item["original_abstract_status"] = "ok"
+            item["article_final_url"] = direct.get("final_url") or article_url
+            return item
+
+    if rss_cfg.get("glm_reader_enabled", True) is not True:
+        item["original_abstract_status"] = (
+            f"direct_{direct_status}" if direct_status else "disabled"
+        )
         item["glm_reader_status"] = "disabled"
         return item
 
@@ -1548,7 +1736,6 @@ def enrich_rss_item_with_original_abstract(item, config=None):
         item["original_abstract_status"] = "reader_not_applicable"
         item["glm_reader_status"] = "not_applicable"
         return item
-    article_url = str(item.get("link") or "").strip()
     if not article_url:
         item["original_abstract_status"] = "no_link"
         item["glm_reader_status"] = "no_link"
@@ -4762,7 +4949,7 @@ def collect_new(opml_path, db_path, per_feed_limit=3, progress_callback=None, si
 
                 new_items.append({
                     "feed": feed["title"], "title": title, "summary": summary,
-                    "rss_abstract": _extract_rss_abstract(summary_raw, title),
+                    **_rss_entry_abstract_fields(entry, title, summary_raw),
                     "link": link, "doi": doi, "authors": authors,
                     "first_author": authors[0] if authors else "未提供",
                     "corresponding_author": "未提供",
@@ -5789,7 +5976,7 @@ def _shared_item_from_entry(feed, entry):
         "feed": feed["title"],
         "title": title,
         "summary": summary,
-        "rss_abstract": _extract_rss_abstract(summary_raw, title),
+        **_rss_entry_abstract_fields(entry, title, summary_raw),
         "link": link,
         "doi": _find_doi(title, summary_raw, link),
         "authors": authors,
@@ -6059,6 +6246,8 @@ def run_shared_rss_ingest(progress_callback=None):
     con.close()
     digested = 0
     abstract_stats = {
+        "from_rss_content": 0,
+        "from_direct_page": 0,
         "attempted": 0,
         "extracted": 0,
         "not_found": 0,
@@ -6090,8 +6279,13 @@ def run_shared_rss_ingest(progress_callback=None):
             enrich_rss_item_with_original_abstract(item, config=cfg)
             _update_shared_queue_item(queue_id, item)
             abstract_status = item.get("original_abstract_status", "")
+            abstract_source = str(item.get("original_abstract_source") or "")
             if abstract_status == "disabled":
                 abstract_stats["disabled"] += 1
+            elif item.get("original_abstract") and abstract_source.startswith("rss:"):
+                abstract_stats["from_rss_content"] += 1
+            elif item.get("original_abstract") and abstract_source.startswith("direct:"):
+                abstract_stats["from_direct_page"] += 1
             elif item.get("glm_reader_attempted"):
                 abstract_stats["attempted"] += 1
                 if item.get("original_abstract"):
@@ -6143,8 +6337,13 @@ def run_shared_rss_ingest(progress_callback=None):
                 "title": item.get("title", ""), "error": str(e),
             })
     reader_suffix = ""
+    if abstract_stats["from_rss_content"] or abstract_stats["from_direct_page"]:
+        reader_suffix += (
+            f"；RSS 自带摘要 {abstract_stats['from_rss_content']} 篇，"
+            f"直接抓页面 {abstract_stats['from_direct_page']} 篇"
+        )
     if glm_reader_stats["attempted"]:
-        reader_suffix = (
+        reader_suffix += (
             f"；智谱 Reader 成功 {glm_reader_stats['succeeded']}/"
             f"{glm_reader_stats['attempted']}"
         )
