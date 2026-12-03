@@ -373,14 +373,19 @@ function renderOperatorRequired(view) {
 
 // ── 路由与刷新 ───────────────────────────────────────────
 
+// 渲染函数接收 stale()：请求返回后若它为真，说明这个页面已经开始了更新的渲染，不能再写入。
 const RENDERERS = {
-  dashboard: () => renderDashboard(),
-  content: () => renderContent(),
-  feeds: () => renderFeeds(),
-  tenants: () => renderTenants(),
-  settings: () => renderSettings(),
-  monitor: () => renderMonitor(),
+  dashboard: renderDashboard,
+  content: renderContent,
+  feeds: renderFeeds,
+  tenants: renderTenants,
+  settings: renderSettings,
+  monitor: renderMonitor,
 };
+
+// 每个页面的渲染序号。切换分页签、改筛选、自动刷新和操作后的重新加载都会发起新渲染，
+// 较早发出的请求即使更晚返回，也不会用旧内容覆盖新内容。
+const renderSeq = {};
 
 function setView(view, tab) {
   if (!VIEWS[view]) view = "dashboard";
@@ -407,17 +412,20 @@ function syncUrl() {
 async function refresh() {
   const view = state.view;
   const container = $(view);
+  const seq = renderSeq[view] = (renderSeq[view] || 0) + 1;
+  const stale = () => renderSeq[view] !== seq;
   if (VIEWS[view].operator && operatorViewsLocked()) {
     // 不再请求注定 403 的接口，直接说明原因和解决办法。
     container.innerHTML = renderOperatorRequired(view);
     return;
   }
   try {
-    await RENDERERS[view]();
+    await RENDERERS[view](stale);
+    if (stale()) return;
     const now = new Date();
     $("lastUpdated").textContent = `更新于 ${now.toLocaleTimeString("zh-CN", {hour12: false})}`;
   } catch (e) {
-    if (e.status === 401) return;
+    if (e.status === 401 || stale()) return;
     console.error(e);
     if (!container.innerHTML.trim()) {
       container.innerHTML = `<div class="callout bad">页面加载失败：${h(e.message)}</div>`;
@@ -425,6 +433,12 @@ async function refresh() {
       toast(`刷新失败：${e.message}`, "error", 5000);
     }
   }
+}
+
+// 操作完成后重新加载发起操作的页面。用户已经切到别的页面时跳过：那里可能有未保存的输入，
+// 回到原页面时 setView 会重新加载。
+async function reloadView(view) {
+  if (state.view === view) await refresh();
 }
 
 // ── 总览 ────────────────────────────────────────────────
@@ -490,8 +504,9 @@ function renderEventList(events, {withDetails = false} = {}) {
   }).join("")}</ul>`;
 }
 
-async function renderDashboard() {
+async function renderDashboard(stale) {
   const o = await api("/api/admin/overview");
+  if (stale()) return;
   const s = o.status || {};
   const app = o.app || {};
   const server = o.server || {};
@@ -542,7 +557,7 @@ async function runTask(el) {
     await api(RUN_ENDPOINTS[el.dataset.task], {method: "POST", body: "{}"});
     toast(`已提交：${label}`);
     await sleep(600);
-    await refresh();
+    await reloadView("dashboard");
   } finally {
     el.disabled = false;
   }
@@ -662,11 +677,12 @@ async function renderPdfContent() {
     </div>`;
 }
 
-async function renderContent() {
+async function renderContent(stale) {
   const tab = state.contentTab;
   const body = tab === "queue" ? await renderRssQueue()
     : tab === "pdf" ? await renderPdfContent()
     : await renderRssDigests();
+  if (stale()) return;
   const cleanup = hasScope("tenant_admin")
     ? `<button class="btn ghost danger" data-action="cleanup" data-source="${tab === "pdf" ? "pdf" : "rss"}">${tab === "pdf" ? "清理 PDF 阅读…" : "清理 RSS…"}</button>`
     : "";
@@ -693,7 +709,7 @@ async function cleanupSource(source) {
     ? `，${result.events_deleted || 0} 条 RSS 事件`
     : `，${result.pending_papers_deleted || 0} 条待匹配论文`;
   toast(`${label}已清理：${result.digests_deleted || 0} 条消息${extra}，释放 ${freedMb} MB。`, "info", 6000);
-  await refresh();
+  await reloadView("content");
 }
 
 function frameMessage(text) {
@@ -768,8 +784,9 @@ function feedStatusKey(row) {
   return FEED_STATUS[row.health.status] ? row.health.status : "unknown";
 }
 
-async function renderFeeds() {
+async function renderFeeds(stale) {
   const [feeds, health] = await Promise.all([api("/api/feeds"), api("/api/admin/feed-health")]);
+  if (stale()) return;
   const byUrl = new Map((health || []).map(f => [f.url, f]));
   const own = new Set((feeds || []).map(f => f.url));
   // 当前租户 OPML 里的源可编辑；只出现在共享抓取状态里的源属于其他租户，只能探测。
@@ -886,7 +903,7 @@ async function addFeed() {
   await api("/api/feeds", {method: "POST", body: JSON.stringify({title, url})});
   state.addingFeed = false;
   toast("已添加订阅源");
-  await renderFeeds();
+  await reloadView("feeds");
 }
 
 async function saveFeed(oldUrl) {
@@ -896,7 +913,7 @@ async function saveFeed(oldUrl) {
   });
   state.editingFeed = null;
   toast("已保存");
-  await renderFeeds();
+  await reloadView("feeds");
 }
 
 async function deleteFeed(url) {
@@ -904,7 +921,7 @@ async function deleteFeed(url) {
   if (!window.confirm(`删除订阅源「${row ? row.title : url}」？`)) return;
   await api(`/api/feeds?url=${encodeURIComponent(url)}`, {method: "DELETE"});
   toast("已删除");
-  await renderFeeds();
+  await reloadView("feeds");
 }
 
 async function probeFeed(button) {
@@ -918,7 +935,7 @@ async function probeFeed(button) {
   toast(result.ok
     ? `探测成功：HTTP ${result.upstream_status || "-"}，新增 ${result.new_items || 0} 篇`
     : `探测完成：${result.category || result.error || "未知错误"}，HTTP ${result.upstream_status || "-"}`, result.ok ? "info" : "error", 6000);
-  await renderFeeds();
+  await reloadView("feeds");
 }
 
 async function importOpmlFile(file) {
@@ -932,13 +949,14 @@ async function importOpmlFile(file) {
   form.append("file", file);
   const result = await api("/api/feeds/import", {method: "POST", body: form});
   toast(`已导入，共 ${result.count ?? "?"} 个源`);
-  await renderFeeds();
+  await reloadView("feeds");
 }
 
 // ── 租户 ────────────────────────────────────────────────
 
-async function renderTenants() {
+async function renderTenants(stale) {
   const data = await api("/api/admin/tenants");
+  if (stale()) return;
   const tenants = data.tenants || [];
   const rows = tenants.map(t => {
     const [kind, label] = TENANT_STATUS[t.status] || ["idle", t.status];
@@ -1008,7 +1026,7 @@ async function submitTenantDialog() {
   }
   $("tenantDialog").close();
   showTokenDialog(title, result.token, result.token_meta || {});
-  await renderTenants();
+  await reloadView("tenants");
 }
 
 function showTokenDialog(title, token, meta) {
@@ -1026,14 +1044,14 @@ async function deleteTenant(id, name) {
   if (!window.confirm(`删除租户「${name}」？\n\n会立即吊销它的全部 Token 并停止调度；数据目录保留，之后可以彻底删除或人工恢复。`)) return;
   await api(`/api/admin/tenants/${encodeURIComponent(id)}/delete`, {method: "POST", body: "{}"});
   toast(`已删除租户「${name}」`);
-  await renderTenants();
+  await reloadView("tenants");
 }
 
 async function purgeTenant(id, name) {
   if (!window.confirm(`彻底删除租户「${name}」？\n\n此操作不可撤销：先把该租户数据备份成 zip 放到 control/backups，然后永久删除它的数据目录和记录。`)) return;
   const result = await api(`/api/admin/tenants/${encodeURIComponent(id)}/purge`, {method: "POST", body: "{}"});
   window.alert(`已彻底删除。备份文件：\n${result.backup_path}`);
-  await renderTenants();
+  await reloadView("tenants");
 }
 
 // ── 设置 ────────────────────────────────────────────────
@@ -1115,11 +1133,12 @@ function renderDeploySection(cfg, local) {
     ${trayHtml}`);
 }
 
-async function renderSettings() {
+async function renderSettings(stale) {
   const [cfg, local] = await Promise.all([
     api("/api/admin/settings"),
     api("/api/admin/local-settings").catch(() => null),
   ]);
+  if (stale()) return;
   const schedule = cfg.schedule || {};
   const rss = cfg.rss || {};
   const ai = cfg.ai || {};
@@ -1268,12 +1287,12 @@ async function saveSettings(button) {
         }})});
       } catch (err) {
         toast(`设置已保存，但托盘设置保存失败：${err.message}`, "error", 8000);
-        await renderSettings();
+        await reloadView("settings");
         return;
       }
     }
     toast("设置已保存");
-    await renderSettings();
+    await reloadView("settings");
   } catch (err) {
     $("saveStatus").textContent = "";
     throw new Error(`保存失败：${err.message}`);
@@ -1318,7 +1337,7 @@ async function refreshTunnel(button) {
     if (status.isConnected) status.textContent = tunnelStatus || "刷新中…";
     if (url && (url !== previousUrl || tunnelStatus === "connected")) {
       toast("Quick Tunnel 地址已更新");
-      if (state.view === "settings") await renderSettings();
+      await reloadView("settings");
       return;
     }
   }
@@ -1343,7 +1362,7 @@ async function restartBackend(button) {
       }
       if (sawOffline || i >= 5) {
         toast("后台服务已恢复");
-        if (state.view === "settings") await renderSettings();
+        await reloadView("settings");
         return;
       }
     } catch (_) {
@@ -1450,16 +1469,20 @@ function drawLogs() {
   box.scrollTop = box.scrollHeight;
 }
 
-async function renderMonitor() {
+async function renderMonitor(stale) {
   const tab = state.monitorTab;
   const tabs = seg("monitorTab", [["perf", "性能"], ["events", "事件"], ["logs", "日志"]], tab);
   if (tab === "events") {
-    state.events = await api("/api/admin/events?limit=200");
+    const events = await api("/api/admin/events?limit=200");
+    if (stale()) return;
+    state.events = events;
     drawEvents();
     return;
   }
   if (tab === "logs") {
-    state.logs = await api(`/api/logs?lines=${encodeURIComponent(state.logLines)}`);
+    const logs = await api(`/api/logs?lines=${encodeURIComponent(state.logLines)}`);
+    if (stale()) return;
+    state.logs = logs;
     $("monitor").innerHTML = `
       <div class="toolbar">
         ${tabs}
@@ -1477,6 +1500,7 @@ async function renderMonitor() {
     api("/api/admin/metrics").catch(err => ({available: false, message: err.message})),
     api("/api/admin/overview"),
   ]);
+  if (stale()) return;
   $("monitor").innerHTML = `<div class="toolbar">${tabs}</div>${renderPerf(metrics, overview)}`;
 }
 
