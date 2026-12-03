@@ -22,7 +22,7 @@ from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree as ET
 
 import feedparser
@@ -227,6 +227,18 @@ RSS_NOT_MODIFIED_STATUSES = frozenset({204, 304})
 WILEY_PUBLISHER_KEY = "wiley"
 WILEY_403_MIN_SECONDS = 24 * 60 * 60
 WILEY_403_MAX_SECONDS = 7 * 24 * 60 * 60
+# Springer 旧的 link.springer.com/search.rss 订阅地址对脚本返回 "Client Challenge"。
+# 运营者配置免费的 Springer Nature Meta API key 后，这类订阅源改走 Meta API（自带摘要）。
+# 免费额度 500 次/天：每个期刊每次抓取只发 1 个请求，且至少间隔 2 小时。
+SPRINGER_API_KEY_ENV = "RSSAI_SPRINGER_API_KEY"
+SPRINGER_META_API_URL = "https://api.springernature.com/meta/v2/json"
+# 免费套餐单页上限 25 条（p=50 会返回 403 "premium feature"）。
+SPRINGER_META_PAGE_SIZE = 25
+SPRINGER_META_MIN_INTERVAL_SECONDS = 2 * 60 * 60
+SPRINGER_META_ABSTRACT_SOURCE = "springer_meta"
+SPRINGER_KEY_HINT = (
+    f"Springer 旧 RSS 已拦截脚本，配置 {SPRINGER_API_KEY_ENV} 后改用 Springer Meta API"
+)
 RSS_FETCH_CONFIG_DEFAULTS = {
     "rss_min_interval_minutes": RSS_MIN_INTERVAL_SECONDS // 60,
     "rss_default_interval_minutes": RSS_DEFAULT_INTERVAL_SECONDS // 60,
@@ -4583,7 +4595,234 @@ def _fetch_exception_category(exc):
     return "network_error"
 
 
+def _springer_api_key():
+    return str(os.environ.get(SPRINGER_API_KEY_ENV) or "").strip()
+
+
+def _springer_journal_id(url):
+    """Return the journal id of a legacy ``link.springer.com/search.rss`` feed URL."""
+
+    parts = urlsplit(str(url or "").strip())
+    host = (parts.hostname or "").lower().rstrip(".")
+    if host != "link.springer.com" or not parts.path.rstrip("/").endswith("/search.rss"):
+        return ""
+    values = parse_qs(parts.query).get("facet-journal-id") or [""]
+    journal_id = str(values[0]).strip()
+    return journal_id if journal_id.isdigit() else ""
+
+
+def _springer_text(value):
+    if isinstance(value, dict):
+        return " ".join(_springer_text(child) for child in value.values())
+    if isinstance(value, list):
+        return " ".join(_springer_text(child) for child in value)
+    return str(value or "")
+
+
+def _springer_record_entry(record):
+    """Convert one Meta API record into a feedparser-style entry."""
+
+    if not isinstance(record, dict):
+        return None
+    doi = str(record.get("doi") or "").strip()
+    title = _springer_text(record.get("title")).strip()
+    if not doi or not title:
+        return None
+    online_date = str(record.get("onlineDate") or record.get("publicationDate") or "").strip()
+    names = [
+        str(creator.get("creator") or "").strip()
+        for creator in record.get("creators") or []
+        if isinstance(creator, dict)
+    ]
+    source = ", ".join(part for part in (
+        str(record.get("publicationName") or "").strip(),
+        f"Volume {record['volume']}" if record.get("volume") else "",
+        f"Issue {record['number']}" if record.get("number") else "",
+    ) if part)
+    # 与 Elsevier RSS 相同的书目行，交给 _extract_pub_info 解析；不会被当成摘要。
+    summary = "".join(
+        f"<p>{html_mod.escape(line)}</p>"
+        for line in (
+            f"Publication date: {online_date}" if online_date else "",
+            f"Source: {source}" if source else "",
+        )
+        if line
+    )
+    entry = feedparser.FeedParserDict({
+        "id": f"doi:{doi}",
+        "title": title,
+        "link": f"https://link.springer.com/article/{doi}",
+        "summary": summary,
+        "authors": [feedparser.FeedParserDict({"name": name}) for name in names if name],
+        "published": online_date,
+        "scitoday_original_abstract": _springer_text(record.get("abstract")),
+        "scitoday_abstract_source": SPRINGER_META_ABSTRACT_SOURCE,
+    })
+    try:
+        entry["published_parsed"] = time.strptime(online_date[:10], "%Y-%m-%d")
+    except ValueError:
+        pass
+    return entry
+
+
+def _feed_entry_abstract_fields(entry):
+    """Abstract supplied by a metadata API entry, used as the item's original abstract."""
+
+    abstract = _clean_original_abstract(getattr(entry, "scitoday_original_abstract", "") or "")
+    if len(abstract) < ARTICLE_MIN_ABSTRACT_CHARS:
+        return {}
+    return {
+        "original_abstract": abstract,
+        "original_abstract_source": str(getattr(entry, "scitoday_abstract_source", "") or "feed"),
+        "original_abstract_status": "ok",
+    }
+
+
+def _fetch_springer_meta_feed(
+    feed,
+    journal_id,
+    api_key,
+    per_feed_limit,
+    since_ts=0,
+    *,
+    max_attempts=2,
+):
+    """Fetch a Springer journal's newest articles (with abstracts) from the Meta API."""
+
+    start = time.time()
+    query = f"journalid:{journal_id}"
+    if since_ts:
+        query += " onlinedatefrom:" + time.strftime("%Y-%m-%d", time.gmtime(since_ts))
+    url = SPRINGER_META_API_URL + "?" + urlencode({
+        "q": query,
+        "s": 1,
+        "p": SPRINGER_META_PAGE_SIZE,
+        "api_key": api_key,
+    })
+
+    def _safe_error(text):
+        return redact_sensitive_text(str(text)).replace(api_key, "[REDACTED]")
+
+    try:
+        response = http_get(
+            url,
+            timeout=35,
+            max_attempts=max_attempts,
+            headers={"Accept": "application/json"},
+        )
+        status = int(getattr(response, "status_code", 0) or 0)
+        common = {
+            "duration_ms": int((time.time() - start) * 1000),
+            "http_status": status,
+            # 请求地址里带 api_key，不能作为 resolved_url 写进数据库。
+            "final_url": "",
+            "retry_after_seconds": _retry_after_seconds(
+                response.headers.get("Retry-After")
+            ),
+        }
+        try:
+            if status == 404:
+                # 时间窗口内没有新文章时 Meta API 返回 404 "No data was found"。
+                return FeedFetchResult(
+                    feed=feed,
+                    category="ok",
+                    cache_hint_seconds=SPRINGER_META_MIN_INTERVAL_SECONDS,
+                    **common,
+                )
+            if status != 200:
+                return FeedFetchResult(
+                    feed=feed,
+                    category=_http_error_category(status),
+                    error=f"Springer Meta API HTTP {status}",
+                    **common,
+                )
+            payload = json.loads(response.content.decode("utf-8"))
+        finally:
+            response.close()
+        records = payload.get("records") if isinstance(payload, dict) else None
+        if not isinstance(records, list):
+            return FeedFetchResult(
+                feed=feed,
+                category="invalid_feed",
+                error="Springer Meta API 返回格式无效",
+                **common,
+            )
+
+        # Meta API 按出版日期排序；RSS 语义是"最新上线在前"，按上线日期重排。
+        candidates = [entry for entry in map(_springer_record_entry, records) if entry]
+        candidates.sort(key=lambda entry: _entry_published_ts(entry) or 0, reverse=True)
+        entries = []
+        skipped_old = 0
+        for entry in candidates:
+            published_ts = _entry_published_ts(entry)
+            if since_ts and published_ts and published_ts < since_ts:
+                skipped_old += 1
+                continue
+            entries.append(entry)
+            if len(entries) >= per_feed_limit:
+                break
+        return FeedFetchResult(
+            feed=feed,
+            entries=entries,
+            category="ok",
+            skipped_old=skipped_old,
+            cache_hint_seconds=SPRINGER_META_MIN_INTERVAL_SECONDS,
+            **common,
+        )
+    except Exception as exc:
+        return FeedFetchResult(
+            feed=feed,
+            category=_fetch_exception_category(exc),
+            error=_safe_error(exc),
+            duration_ms=int((time.time() - start) * 1000),
+        )
+
+
 def _fetch_single_feed(
+    feed,
+    per_feed_limit,
+    since_ts=0,
+    state=None,
+    *,
+    max_attempts=2,
+    session=None,
+):
+    """抓取单个订阅源，返回带 HTTP/错误分类的结构化结果。"""
+
+    journal_id = _springer_journal_id(feed.get("url"))
+    if journal_id:
+        api_key = _springer_api_key()
+        if api_key:
+            return _fetch_springer_meta_feed(
+                feed,
+                journal_id,
+                api_key,
+                per_feed_limit,
+                since_ts,
+                max_attempts=max_attempts,
+            )
+        result = _fetch_rss_feed(
+            feed,
+            per_feed_limit,
+            since_ts,
+            state,
+            max_attempts=max_attempts,
+            session=session,
+        )
+        if not result.ok:
+            result.error = f"{result.error}（{SPRINGER_KEY_HINT}）"
+        return result
+    return _fetch_rss_feed(
+        feed,
+        per_feed_limit,
+        since_ts,
+        state,
+        max_attempts=max_attempts,
+        session=session,
+    )
+
+
+def _fetch_rss_feed(
     feed,
     per_feed_limit,
     since_ts=0,
@@ -4770,6 +5009,7 @@ def collect_new(opml_path, db_path, per_feed_limit=3, progress_callback=None, si
                     "source_info": source_info,
                     "article_type": _classify_type(title, summary_raw, feed["title"]),
                 })
+                new_items[-1].update(_feed_entry_abstract_fields(entry))
 
     con.close()
     return new_items
@@ -5785,7 +6025,7 @@ def _shared_item_from_entry(feed, entry):
     summary = _clean(summary_raw, 1200)
     authors = _get_authors(entry)
     pub_date, source_info = _extract_pub_info(summary_raw)
-    return {
+    item = {
         "feed": feed["title"],
         "title": title,
         "summary": summary,
@@ -5802,6 +6042,8 @@ def _shared_item_from_entry(feed, entry):
         "feed_url": feed["url"],
         "feed_title": feed["title"],
     }
+    item.update(_feed_entry_abstract_fields(entry))
+    return item
 
 
 def _store_shared_fetch_entries(con, result):

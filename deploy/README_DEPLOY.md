@@ -65,6 +65,8 @@ sudo find /opt/scitoday/ServerData -type d -exec chmod 700 {} +
 sudo find /opt/scitoday/ServerData -type f -exec chmod 600 {} +
 
 # 5) 改 scitoday.env: 把 RSSAI_TRUSTED_HOSTS 换成你的真实域名(关键!)
+#    订阅了 Springer 期刊时再加一行 RSSAI_SPRINGER_API_KEY=<Springer Nature Meta API key>
+#    (旧的 link.springer.com/search.rss 已拦截脚本, 配置后改走 Meta API, 见 README_BACKEND.md)
 sudo nano /opt/scitoday/SciToday_Server/deploy/scitoday.env
 
 # 6) 装并启用服务
